@@ -229,8 +229,12 @@ struct llama_hparams {
     // for ZAYA1 CCA layers: q + k channels in the conv state
     uint32_t n_cca_qk = 0;
 
-    // for ZAYA1: width of the router MLP
-    uint32_t n_router_hidden = 0;
+    // for ZAYA1: width of the router MLP and optional self-speculative diffusion params
+    uint32_t n_router_hidden           = 0;
+    uint32_t zaya_diffusion_block_size = 0;
+    uint32_t zaya_markov_rank          = 0;
+    uint32_t zaya_mask_token_id        = 0;
+    float    zaya_draft_temp_scale     = 0.6f;
 
     // kimi-k3
     uint32_t n_expert_latent      = 0;      // routed_expert_hidden_size (0 = experts run at n_embd)

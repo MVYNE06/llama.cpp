@@ -953,8 +953,9 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_ctx_norm  = nullptr;
 
     // zaya1
-    struct ggml_tensor * res_scale_in   = nullptr;
-    struct ggml_tensor * res_scale_in_b = nullptr;
+    struct ggml_tensor * res_scale_in     = nullptr;
+    struct ggml_tensor * res_scale_in_b   = nullptr;
+    struct ggml_tensor * diffusion_output = nullptr;
 
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;

@@ -6,6 +6,10 @@ void llama_model_zaya1::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SSM_CONV_KERNEL,             hparams.ssm_d_conv);
     ml.get_key(LLM_KV_ROUTER_HIDDEN_SIZE,          hparams.n_router_hidden);
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key(LLM_KV_DIFFUSION_BLOCK_SIZE,        hparams.zaya_diffusion_block_size, false);
+    ml.get_key(LLM_KV_DIFFUSION_MARKOV_RANK,       hparams.zaya_markov_rank,          false);
+    ml.get_key(LLM_KV_DIFFUSION_DRAFT_TEMP_SCALE,  hparams.zaya_draft_temp_scale,     false);
+    ml.get_key(LLM_KV_TOKENIZER_MASK_ID,           hparams.zaya_mask_token_id,        false);
 
     if (hparams.ssm_d_conv != 2) {
         throw std::runtime_error("zaya1: only ssm.conv_kernel == 2 is supported");
@@ -47,6 +51,14 @@ void llama_model_zaya1::load_arch_tensors(llama_model_loader &) {
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
     if (output == nullptr) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    // Optional ZAYA1.5 self-speculative diffusion draft & Markov heads (ignored in plain AR mode)
+    diffusion_output = create_tensor(tn(LLM_TENSOR_DIFFUSION_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    if (hparams.zaya_markov_rank > 0) {
+        const int64_t n_mr = hparams.zaya_markov_rank;
+        dspark_markov_w1 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), {n_mr, n_vocab}, TENSOR_NOT_REQUIRED);
+        dspark_markov_w2 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), {n_mr, n_vocab}, TENSOR_NOT_REQUIRED);
     }
 
     for (int i = 0; i < n_layer; ++i) {

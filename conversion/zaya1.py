@@ -74,14 +74,19 @@ class ZayaModel(TextModel):
         self.gguf_writer.add_expert_feed_forward_length(hparams["moe_intermediate_size"])
         self.gguf_writer.add_ssm_conv_kernel(hparams["cca_time0"])
         self.gguf_writer.add_router_hidden_size(hparams["router_hidden_size"])
+        if sf := hparams.get("single_forward"):
+            arch = gguf.MODEL_ARCH_NAMES[self.model_arch]
+            if "block_size" in sf:
+                self.gguf_writer.add_uint32(f"{arch}.diffusion.block_size", int(sf["block_size"]))
+            if "markov_rank" in sf:
+                self.gguf_writer.add_uint32(f"{arch}.diffusion.markov_rank", int(sf["markov_rank"]))
+            if "draft_head_type" in sf:
+                self.gguf_writer.add_string(f"{arch}.diffusion.draft_head_type", str(sf["draft_head_type"]))
+            temp_scale = float(sf.get("draft_temperature_scale", 0.6))
+            self.gguf_writer.add_float32(f"{arch}.diffusion.draft_temperature_scale", temp_scale)
 
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
-        name, _ = item
-        # skip the draft head tensors now, they will be added as part of the TiDAR changes
-        if name.startswith(("diffusion_output_layer.", "diffusion_markov_head.")):
-            return None
-
         return super().filter_tensors(item)
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
@@ -92,6 +97,12 @@ class ZayaModel(TextModel):
                 gguf.MODEL_TENSOR.ROUTER_FC2,
                 gguf.MODEL_TENSOR.ROUTER_OUT)):
             return gguf.GGMLQuantizationType.F32
+        # keep ZAYA1.5 diffusion draft & Markov heads in F16 for Vega 7 (zero overflow verified)
+        if any(self.match_model_tensor_name(new_name, key, bid) for key in (
+                gguf.MODEL_TENSOR.DIFFUSION_OUTPUT,
+                gguf.MODEL_TENSOR.DSPARK_MARKOV_W1,
+                gguf.MODEL_TENSOR.DSPARK_MARKOV_W2)):
+            return gguf.GGMLQuantizationType.F16
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
@@ -133,6 +144,11 @@ class ZayaModel(TextModel):
             return
         if is_tensor(gguf.MODEL_TENSOR.TOKEN_EMBD):
             data_torch = data_torch[:self._n_vocab]
+        elif is_tensor(gguf.MODEL_TENSOR.DIFFUSION_OUTPUT) or is_tensor(gguf.MODEL_TENSOR.DSPARK_MARKOV_W1):
+            data_torch = data_torch[:self._n_vocab].to(torch.float16)
+        elif is_tensor(gguf.MODEL_TENSOR.DSPARK_MARKOV_W2):
+            # draft-heads.safetensors stores w2 as [markov_rank, n_vocab]; transpose to [n_vocab, markov_rank] for ggml_mul_mat
+            data_torch = data_torch.t().contiguous()[:self._n_vocab].to(torch.float16)
         elif is_tensor(gguf.MODEL_TENSOR.SSM_CONV1D):
             data_torch = data_torch.squeeze(1)
         elif is_tensor(gguf.MODEL_TENSOR.CCA_CONV_GRP):

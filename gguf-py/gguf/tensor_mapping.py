@@ -3582,6 +3582,9 @@ class TensorNameMap:
             MODEL_TENSOR.ROUTER_FC1:    ("model.layers.{bid}.mlp.gate.router_mlp.fc1",),
             MODEL_TENSOR.ROUTER_FC2:    ("model.layers.{bid}.mlp.gate.router_mlp.fc2",),
             MODEL_TENSOR.ROUTER_OUT:    ("model.layers.{bid}.mlp.gate.router_mlp.out_proj",),
+            MODEL_TENSOR.DIFFUSION_OUTPUT: ("diffusion_output_layer",),
+            MODEL_TENSOR.DSPARK_MARKOV_W1: ("diffusion_markov_head.w1",),
+            MODEL_TENSOR.DSPARK_MARKOV_W2: ("diffusion_markov_head.w2",),
         },
         MODEL_ARCH.ARCTIC: {
             MODEL_TENSOR.FFN_NORM: (
