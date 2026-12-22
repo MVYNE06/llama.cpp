@@ -254,6 +254,18 @@ ggml_tensor * llama_model_zaya1::graph::build_cca_block(const llama_model & mode
         const size_t conv_row = ggml_row_size(conv_state->type, n_hist * n_qk);
         const size_t v_row    = ggml_row_size(v_state->type, n_v_half);
 
+        // Save per-token CCA conv & delayed-value snapshots for M=0 verify-only SuffixDecoding steps
+        if (zaya_sf && zaya_sf->n_mask == 0 && zaya_sf->n_verify > 1 && n_seqs == 1 && n_seq_tokens == zaya_sf->n_verify) {
+            for (int64_t j = 0; j < zaya_sf->n_verify; ++j) {
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                        ggml_view_2d(ctx0, qk, n_hist, n_qk, qk->nb[1], (j + 1) * ggml_element_size(qk)),
+                        ggml_view_1d(ctx0, zaya_sf->r_snap[il], n_hist * n_qk, j * zaya_sf->r_snap[il]->nb[1])));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                        ggml_view_1d(ctx0, v_del_ext, n_v_half, (j + 1) * v_del_ext->nb[1]),
+                        ggml_view_1d(ctx0, zaya_sf->s_snap[il], n_v_half, j * zaya_sf->s_snap[il]->nb[1])));
+            }
+        }
+
         ggml_build_forward_expand(gf, ggml_cpy(ctx0,
                 ggml_view_3d(ctx0, qk, n_hist, n_qk, n_seqs, qk->nb[1], qk->nb[2], n_seq_tokens * ggml_element_size(qk)),
                 ggml_view_2d(ctx0, conv_state, n_hist * n_qk, n_seqs, conv_state->nb[1], kv_head * conv_row)));

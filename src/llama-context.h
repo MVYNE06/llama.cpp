@@ -308,6 +308,9 @@ public:
     bool    zaya_sf_markov_bias_subset(llama_token prev_token, const int32_t * cand_ids, int32_t n_cand, float * out_bias);
     void    zaya_sf_set_telemetry(bool enable);
     void    zaya_sf_set_des_mode(int32_t des_mode);
+    bool    zaya_sf_set_frspec_vocab(const int32_t * ids, int32_t n_ids);
+    int32_t zaya_sf_get_frspec_size() const;
+    const int32_t * zaya_sf_get_frspec_ids() const;
     double  zaya_sf_get_last_avg_unique_experts() const;
     int32_t zaya_sf_get_last_skip_count() const;
     float   zaya_sf_get_draft_temp_scale() const;
@@ -576,6 +579,12 @@ private:
     ggml_tensor *               zaya_sf_draft_h_in = nullptr;
     ggml_tensor *               zaya_sf_draft_out  = nullptr;
     int32_t                     zaya_sf_draft_n_rows = 0;
+    int32_t                     zaya_sf_draft_n_vocab = 0;
+    // Dynamic FR-Spec compact draft vocab tensor
+    std::vector<int32_t>        zaya_sf_frspec_ids;
+    ggml_context_ptr            zaya_sf_frspec_ctx;
+    ggml_backend_buffer_ptr     zaya_sf_frspec_buf;
+    ggml_tensor *               zaya_sf_frspec_w   = nullptr;
     ggml_context_ptr            zaya_sf_markov_ctx;
     ggml_backend_t              zaya_sf_markov_backend = nullptr;
     ggml_gallocr_ptr            zaya_sf_markov_allocr;

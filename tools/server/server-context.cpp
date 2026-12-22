@@ -6953,7 +6953,20 @@ void server_routes::init_routes() {
         const bool    use_markov    = body.value("use_markov", true);
         const int32_t mask_offset   = body.value("mask_offset", 0);
         const int32_t des_mode      = body.value("des_mode", 0);
+        const bool    suffix_decode = body.value("suffix_decode", false);
+        const int32_t suffix_min_l  = body.value("suffix_min_len", 3);
+        const int32_t suffix_max_k  = body.value("suffix_max_k", 5);
         llama_zaya_sf_set_des_mode(ctx, des_mode);
+        // Optional Dynamic FR-Spec shortlist (union static IDs with unique prompt IDs, capped at 32768)
+        std::vector<int32_t> frspec_union;
+        if (body.contains("frspec_vocab") && body["frspec_vocab"].is_array()) {
+            const auto & arr = body["frspec_vocab"];
+            frspec_union.reserve(std::min<size_t>(32768, arr.size() + 1024));
+            for (const auto & v : arr) {
+                if (frspec_union.size() >= 32768) break;
+                if (v.is_number_integer()) frspec_union.push_back(v.get<int32_t>());
+            }
+        }
         const int32_t n_vocab       = llama_vocab_n_tokens(vocab);
         const llama_token mask_tok  = llama_zaya_sf_get_mask_token_id(ctx);
         const llama_token eos_tok   = llama_vocab_eos(vocab);
@@ -7069,7 +7082,7 @@ void server_routes::init_routes() {
             return true;
         };
 
-        auto draft_from_canvas = [&](llama_token anchor_tok, int32_t n_accept_prev, std::vector<llama_token> & next_drafts, int32_t n_want, int64_t & markov_us) {
+        auto draft_from_canvas = [&](llama_token anchor_tok, int32_t n_accept_prev, std::vector<llama_token> & next_drafts, int32_t n_want, int64_t & markov_us, int64_t & draft_us) {
             next_drafts.clear();
             if (n_want <= 0) return;
             static std::vector<int32_t> mask_rows;
@@ -7077,10 +7090,15 @@ void server_routes::init_routes() {
             for (int32_t d = 0; d < n_want; ++d) {
                 mask_rows[d] = std::clamp(n_accept_prev + mask_offset + d, 0, n_mask - 1);
             }
+            int64_t td0 = ggml_time_us();
             const float * dlogits = llama_zaya_sf_compute_draft_logits(ctx, mask_rows.data(), n_want);
+            draft_us += (ggml_time_us() - td0);
             if (!dlogits) return;
+            const int32_t fr_n = llama_zaya_sf_get_frspec_size(ctx);
+            const int32_t * fr_ids = llama_zaya_sf_get_frspec_ids(ctx);
+            const int32_t d_vocab = (fr_n > 0 && fr_ids) ? fr_n : n_vocab;
             const float inv_t = draft_temp > 0.0f ? (1.0f / draft_temp) : 1.0f;
-            const int32_t top_k = std::min<int32_t>(512, n_vocab);
+            const int32_t top_k = std::min<int32_t>(512, d_vocab);
             static std::vector<std::pair<float, int32_t>> heap;
             static std::vector<int32_t> cand_ids;
             static std::vector<float> cand_bias;
@@ -7095,7 +7113,7 @@ void server_routes::init_routes() {
             llama_token prev = anchor_tok;
             int64_t tm0 = ggml_time_us();
             for (int32_t d = 0; d < n_want; ++d) {
-                const float * base = dlogits + (size_t) d * (size_t) n_vocab;
+                const float * base = dlogits + (size_t) d * (size_t) d_vocab;
                 if (use_markov) {
                     // Extract Top-512 candidates by base draft logit using a min-heap (branch-light O(V))
                     heap.clear();
@@ -7104,7 +7122,7 @@ void server_routes::init_routes() {
                     }
                     std::make_heap(heap.begin(), heap.end(), min_cmp);
                     float thresh = heap.front().first;
-                    for (int32_t i = top_k; i < n_vocab; ++i) {
+                    for (int32_t i = top_k; i < d_vocab; ++i) {
                         float v = base[i];
                         if (v > thresh) {
                             std::pop_heap(heap.begin(), heap.end(), min_cmp);
@@ -7114,7 +7132,7 @@ void server_routes::init_routes() {
                         }
                     }
                     for (int32_t j = 0; j < top_k; ++j) {
-                        cand_ids[j] = heap[j].second;
+                        cand_ids[j] = (fr_ids && fr_n > 0) ? fr_ids[heap[j].second] : heap[j].second;
                     }
                     if (llama_zaya_sf_markov_bias_subset(ctx, prev, cand_ids.data(), top_k, cand_bias.data())) {
                         // Compute scaled logits and normalized Top-512 probabilities (lossless for stochastic rejection sampling)
@@ -7136,7 +7154,7 @@ void server_routes::init_routes() {
                             for (int32_t j = 0; j < top_k; ++j) cand_probs[j] *= inv_z;
                         }
                         prev = bid;
-                    } else if (llama_zaya_sf_markov_bias(ctx, prev, markov_bias.data())) {
+                    } else if (!fr_ids && llama_zaya_sf_markov_bias(ctx, prev, markov_bias.data())) {
                         float best = -1e30f; llama_token bid = 0;
                         for (int32_t i = 0; i < n_vocab; ++i) {
                             float v = (base[i] + markov_bias[i]) * inv_t;
@@ -7144,13 +7162,13 @@ void server_routes::init_routes() {
                         }
                         prev = bid;
                     } else {
-                        prev = heap[0].second;
+                        prev = cand_ids[0];
                     }
                 } else {
                     float best = -1e30f; llama_token bid = 0;
-                    for (int32_t i = 0; i < n_vocab; ++i) {
+                    for (int32_t i = 0; i < d_vocab; ++i) {
                         float v = base[i] * inv_t;
-                        if (v > best) { best = v; bid = i; }
+                        if (v > best) { best = v; bid = (fr_ids && fr_n > 0) ? fr_ids[i] : i; }
                     }
                     prev = bid;
                 }
@@ -7159,6 +7177,26 @@ void server_routes::init_routes() {
             markov_us += (ggml_time_us() - tm0);
         };
 
+        // Union static FR-Spec list with unique prompt token IDs (capped at 32768)
+        if (!frspec_union.empty()) {
+            std::vector<uint8_t> seen_fr((size_t) n_vocab, 0);
+            for (int32_t id : frspec_union) {
+                if (id >= 0 && id < n_vocab) seen_fr[(size_t) id] = 1;
+            }
+            for (llama_token tk : ptoks) {
+                if (frspec_union.size() >= 32768) break;
+                if (tk >= 0 && tk < n_vocab && !seen_fr[(size_t) tk]) {
+                    seen_fr[(size_t) tk] = 1;
+                    frspec_union.push_back((int32_t) tk);
+                }
+            }
+            llama_zaya_sf_set_frspec_vocab(ctx, frspec_union.data(), (int32_t) frspec_union.size());
+        } else {
+            llama_zaya_sf_set_frspec_vocab(ctx, nullptr, 0);
+        }
+
+        int32_t last_suffix_steps = 0;
+        double last_draft_ms_avg = 0.0;
         auto run_sf_greedy = [&](int32_t n_gen, bool is_double, llama_tokens & out_toks,
                                  double & pp_tps, double & eff_tps, double & mean_acc,
                                  double & step_ms_avg, double & avg_exp, double & skip_pct,
@@ -7171,27 +7209,91 @@ void server_routes::init_routes() {
             llama_pos pos = n_prompt - 1;
             llama_token anchor = ptoks[n_prompt - 1];
             std::vector<llama_token> drafts(n_verify - 1, anchor);
-            llama_batch b = llama_batch_init(n_verify + n_mask, 0, 1);
-            int32_t n_steps = 0, total_acc_drafts = 0;
+            llama_batch b = llama_batch_init(std::max(n_verify + n_mask, suffix_max_k + 1), 0, 1);
+            int32_t n_steps = 0, total_acc_drafts = 0, suffix_steps = 0;
             double sum_exp = 0.0; int32_t sum_skips = 0, total_tokens_run = 0;
-            int64_t markov_us = 0;
+            int64_t markov_us = 0, draft_us = 0;
+            // Lightweight CPU SuffixDecoding n-gram table (O(1) lookup, indexed on prompt + generated output)
+            std::vector<llama_token> hist_toks(ptoks.begin(), ptoks.end());
+            auto hash_gram = [&](int32_t end_excl, int32_t len) -> uint64_t {
+                uint64_t h = 14695981039346656037ULL ^ (uint64_t) len;
+                for (int32_t i = end_excl - len; i < end_excl; ++i) {
+                    h ^= (uint64_t)(uint32_t) hist_toks[(size_t) i] + 0x9e3779b97f4a7c15ULL;
+                    h *= 1099511628211ULL;
+                }
+                return h;
+            };
+            std::unordered_map<uint64_t, int32_t> suf_map;
+            const int32_t suf_max_len = 6;
+            const int32_t suf_min = std::max<int32_t>(2, suffix_min_l);
+            const int32_t suf_k_cap = std::max<int32_t>(1, suffix_max_k);
+            auto index_suf = [&](int32_t from_idx, int32_t to_excl) {
+                if (!suffix_decode) return;
+                for (int32_t e = std::max(suf_min, from_idx); e < to_excl; ++e) {
+                    const int32_t ml = std::min(suf_max_len, e);
+                    for (int32_t l = suf_min; l <= ml; ++l) {
+                        suf_map[hash_gram(e, l)] = e;
+                    }
+                }
+            };
+            if (suffix_decode) {
+                suf_map.reserve(hist_toks.size() * 4 + 256);
+                index_suf(suf_min, (int32_t) hist_toks.size());
+            }
+            auto try_suffix_propose = [&](std::vector<llama_token> & prop) -> bool {
+                if (!suffix_decode || (int32_t) hist_toks.size() < suf_min + 1) return false;
+                const int32_t cur_end = (int32_t) hist_toks.size();
+                const int32_t ml = std::min(suf_max_len, cur_end);
+                for (int32_t l = ml; l >= suf_min; --l) {
+                    auto it = suf_map.find(hash_gram(cur_end, l));
+                    if (it == suf_map.end()) continue;
+                    const int32_t match_end = it->second;
+                    if (match_end >= cur_end - 1) continue;
+                    // Verify exact token suffix match (no hash collision risk)
+                    bool ok = true;
+                    for (int32_t j = 1; j <= l; ++j) {
+                        if (hist_toks[(size_t)(match_end - j)] != hist_toks[(size_t)(cur_end - j)]) { ok = false; break; }
+                    }
+                    if (!ok) continue;
+                    const int32_t avail = std::min<int32_t>(suf_k_cap, cur_end - match_end);
+                    if (avail <= 0) continue;
+                    prop.clear();
+                    for (int32_t j = 0; j < avail; ++j) {
+                        prop.push_back(hist_toks[(size_t)(match_end + j)]);
+                    }
+                    return true;
+                }
+                return false;
+            };
+            bool next_is_suffix = false;
+            if (suffix_decode && try_suffix_propose(drafts)) {
+                next_is_suffix = true;
+            }
             int64_t t0 = ggml_time_us();
 
             while ((int32_t) out_toks.size() < n_gen) {
+                const bool cur_is_suffix = next_is_suffix && !is_double;
+                const int32_t cur_v = cur_is_suffix ? ((int32_t) drafts.size() + 1) : n_verify;
+                if (cur_is_suffix) {
+                    llama_zaya_sf_configure(ctx, cur_v, 0, telemetry);
+                    suffix_steps++;
+                } else if (!is_double) {
+                    llama_zaya_sf_configure(ctx, n_verify, n_mask, telemetry);
+                } else {
+                    llama_zaya_sf_configure(ctx, n_verify, 0, telemetry);
+                }
                 b.n_tokens = 0;
-                // Verify block: [anchor, draft_0 .. draft_{V-2}] at pos .. pos+V-1
+                // Verify block: [anchor, draft_0 .. draft_{cur_v-2}] at pos .. pos+cur_v-1
                 push_tok(b, anchor, pos, true);
-                for (int32_t j = 0; j < n_verify - 1; ++j) {
+                for (int32_t j = 0; j < cur_v - 1; ++j) {
                     push_tok(b, drafts[j], pos + 1 + j, true);
                 }
-                if (!is_double) {
+                if (!is_double && !cur_is_suffix) {
                     // Single-forward shared mask canvas: batch positions pos+V .. pos+V+M-1 (monotonic for batch_allocr);
                     // llm_graph_input_pos shifts RoPE positions of mask rows back to pos+1 .. pos+M
                     for (int32_t m = 0; m < n_mask; ++m) {
                         push_tok(b, mask_tok, pos + n_verify + m, false);
                     }
-                } else {
-                    llama_zaya_sf_configure(ctx, n_verify, 0, telemetry);
                 }
 
                 if (llama_decode(ctx, b) != 0) { llama_batch_free(b); return false; }
@@ -7202,15 +7304,17 @@ void server_routes::init_routes() {
                     total_tokens_run += b.n_tokens;
                 }
 
-                // Exact greedy verification across verify rows 0 .. V-1
+                // Exact greedy verification across verify rows 0 .. cur_v-1
                 int32_t n_accept = 1; // anchor is always accepted
                 llama_token next_tok = 0; float mg = 0.0f;
-                for (int32_t j = 0; j < n_verify; ++j) {
+                const int32_t prev_hist_sz = (int32_t) hist_toks.size();
+                for (int32_t j = 0; j < cur_v; ++j) {
                     const float * lg = llama_get_logits_ith(ctx, j);
                     argmax_top2(lg, next_tok, mg);
                     out_toks.push_back(next_tok);
+                    hist_toks.push_back(next_tok);
                     if ((int32_t) out_toks.size() >= n_gen) { n_accept = j + 1; break; }
-                    if (j < n_verify - 1) {
+                    if (j < cur_v - 1) {
                         if (next_tok == drafts[j]) {
                             n_accept = j + 2;
                             total_acc_drafts++;
@@ -7219,8 +7323,11 @@ void server_routes::init_routes() {
                             break;
                         }
                     } else {
-                        n_accept = n_verify;
+                        n_accept = cur_v;
                     }
+                }
+                if (suffix_decode) {
+                    index_suf(prev_hist_sz, (int32_t) hist_toks.size());
                 }
 
                 // Rewind KV + CCA conv/v-del state to pos + n_accept
@@ -7235,7 +7342,39 @@ void server_routes::init_routes() {
 
                 if ((int32_t) out_toks.size() < n_gen) {
                     if (!is_double) {
-                        draft_from_canvas(anchor, n_accept, drafts, n_verify - 1, markov_us);
+                        next_is_suffix = false;
+                        if (suffix_decode && try_suffix_propose(drafts)) {
+                            next_is_suffix = true;
+                        } else if (!cur_is_suffix) {
+                            draft_from_canvas(anchor, n_accept, drafts, n_verify - 1, markov_us, draft_us);
+                        } else {
+                            // Previous step was M=0 suffix (no mask canvas computed).
+                            // Run SF(1, n_mask) at pos, emit its exact verify[0] token, commit pos, and draft for pos+1!
+                            llama_zaya_sf_configure(ctx, 1, n_mask, telemetry);
+                            b.n_tokens = 0;
+                            push_tok(b, anchor, pos, true);
+                            for (int32_t m = 0; m < n_mask; ++m) push_tok(b, mask_tok, pos + 1 + m, false);
+                            if (llama_decode(ctx, b) != 0) { llama_batch_free(b); return false; }
+                            llama_synchronize(ctx);
+                            const float * lg0 = llama_get_logits_ith(ctx, 0);
+                            llama_token t0_next = 0; float mg0 = 0.0f;
+                            argmax_top2(lg0, t0_next, mg0);
+                            llama_zaya_sf_commit(ctx, 1, pos);
+                            out_toks.push_back(t0_next);
+                            hist_toks.push_back(t0_next);
+                            if (suffix_decode) {
+                                index_suf((int32_t) hist_toks.size() - 1, (int32_t) hist_toks.size());
+                            }
+                            pos += 1;
+                            n_steps++;
+                            anchor = t0_next;
+                            if (anchor == eos_tok || (int32_t) out_toks.size() >= n_gen) break;
+                            if (suffix_decode && try_suffix_propose(drafts)) {
+                                next_is_suffix = true;
+                            } else {
+                                draft_from_canvas(anchor, 1, drafts, n_verify - 1, markov_us, draft_us);
+                            }
+                        }
                     } else {
                         // Double-forward second pass: [anchor] + M mask rows at pos .. pos+M
                         llama_zaya_sf_configure(ctx, 1, n_mask, telemetry);
@@ -7244,7 +7383,7 @@ void server_routes::init_routes() {
                         for (int32_t m = 0; m < n_mask; ++m) push_tok(b, mask_tok, pos + 1 + m, false);
                         if (llama_decode(ctx, b) != 0) { llama_batch_free(b); return false; }
                         llama_synchronize(ctx);
-                        draft_from_canvas(anchor, 0, drafts, n_verify - 1, markov_us);
+                        draft_from_canvas(anchor, 0, drafts, n_verify - 1, markov_us, draft_us);
                         llama_zaya_sf_commit(ctx, 1, pos);
                     }
                 }
@@ -7253,6 +7392,8 @@ void server_routes::init_routes() {
             int64_t t1 = ggml_time_us();
             double dt_ms = (t1 - t0) / 1000.0;
             n_steps_out = n_steps;
+            last_suffix_steps = suffix_steps;
+            last_draft_ms_avg = n_steps > 0 ? (draft_us / 1000.0) / n_steps : 0.0;
             step_ms_avg = n_steps > 0 ? dt_ms / n_steps : 0.0;
             eff_tps = dt_ms > 0.0 ? (double) out_toks.size() * 1000.0 / dt_ms : 0.0;
             mean_acc = n_steps > 0 ? (double) total_acc_drafts / n_steps : 0.0;
@@ -7271,6 +7412,9 @@ void server_routes::init_routes() {
         out["draft_temp"] = draft_temp;
         out["use_markov"] = use_markov;
         out["mask_offset"] = mask_offset;
+        out["des_mode"] = des_mode;
+        out["frspec_size"] = llama_zaya_sf_get_frspec_size(ctx);
+        out["suffix_decode"] = suffix_decode;
 
         if (mode == "ar") {
             llama_tokens toks; std::vector<float> margins;
@@ -7389,6 +7533,9 @@ void server_routes::init_routes() {
             out["mean_accepted_tokens"] = macc;
             out["step_ms"] = step_ms;
             out["markov_ms_per_step"] = mkms;
+            out["draft_ms_per_step"] = last_draft_ms_avg;
+            out["suffix_steps"] = last_suffix_steps;
+            out["suffix_step_pct"] = nst > 0 ? (100.0 * last_suffix_steps / nst) : 0.0;
             out["avg_unique_experts_per_layer"] = avg_exp;
             out["skip_expert_pct"] = skip_pct;
             out["n_steps"] = nst;
