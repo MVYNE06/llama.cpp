@@ -299,6 +299,18 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // ZAYA1.5 self-speculative diffusion (single_forward)
+    bool    zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool enable_telemetry);
+    bool    zaya_sf_commit(int32_t n_accept, llama_pos pos_start);
+    float * zaya_sf_get_draft_logits();
+    bool    zaya_sf_markov_bias(llama_token prev_token, float * out_bias);
+    void    zaya_sf_set_telemetry(bool enable);
+    double  zaya_sf_get_last_avg_unique_experts() const;
+    int32_t zaya_sf_get_last_skip_count() const;
+    float   zaya_sf_get_draft_temp_scale() const;
+    llama_token zaya_sf_get_mask_token_id() const;
+    bool    zaya_sf_has_heads() const;
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -547,4 +559,18 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // ZAYA1.5 self-speculative diffusion runtime state
+    mutable llama_zaya_sf_state zaya_sf;
+    ggml_context_ptr            zaya_sf_snap_ctx;
+    ggml_backend_buffer_ptr     zaya_sf_snap_buf;
+    std::vector<float>          zaya_sf_draft_logits_host;
+    ggml_context_ptr            zaya_sf_markov_ctx;
+    ggml_backend_t              zaya_sf_markov_backend = nullptr;
+    ggml_gallocr_ptr            zaya_sf_markov_allocr;
+    ggml_cgraph *               zaya_sf_markov_gf   = nullptr;
+    ggml_tensor *               zaya_sf_markov_prev = nullptr;
+    ggml_tensor *               zaya_sf_markov_out  = nullptr;
+    double                      zaya_sf_last_avg_unique_experts = 0.0;
+    int32_t                     zaya_sf_last_skip_count = 0;
 };

@@ -1163,6 +1163,10 @@ public:
         metrics.reset_bucket();
     }
 
+    llama_context * get_ctx_zaya() const {
+        return ctx_tgt;
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -6927,6 +6931,410 @@ void server_routes::init_routes() {
         }
 
         res->ok(json{{"content", std::move(content)}});
+        return res;
+    };
+
+    this->post_zaya_diffusion = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        llama_context * ctx = ctx_server.get_ctx_zaya();
+        const llama_vocab * vocab = ctx_server.vocab;
+        if (!ctx || !vocab) {
+            res->error(format_error_response("no active context", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
+        const std::string mode      = body.value("mode", "single_forward");
+        const std::string prompt    = body.value("prompt", "");
+        const int32_t n_predict     = body.value("n_predict", 64);
+        const int32_t n_verify      = body.value("n_verify", 8);
+        const int32_t n_mask        = body.value("n_mask", 16);
+        const float   draft_temp    = body.value("draft_temp", llama_zaya_sf_get_draft_temp_scale(ctx));
+        const bool    telemetry     = body.value("telemetry", true);
+        const bool    use_markov    = body.value("use_markov", true);
+        const int32_t mask_offset   = body.value("mask_offset", 0);
+        const int32_t n_vocab       = llama_vocab_n_tokens(vocab);
+        const llama_token mask_tok  = llama_zaya_sf_get_mask_token_id(ctx);
+        const llama_token eos_tok   = llama_vocab_eos(vocab);
+
+        auto argmax_top2 = [n_vocab](const float * logits, llama_token & best_id, float & margin) {
+            float b1 = -1e30f, b2 = -1e30f;
+            llama_token i1 = 0;
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                float v = logits[i];
+                if (v > b1) { b2 = b1; b1 = v; i1 = i; }
+                else if (v > b2) { b2 = v; }
+            }
+            best_id = i1;
+            margin  = b1 - b2;
+        };
+        auto cos_sim = [n_vocab](const float * a, const float * b) -> double {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                double x = a[i], y = b[i];
+                dot += x * y; na += x * x; nb += y * y;
+            }
+            return (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+        };
+        auto push_tok = [](llama_batch & b, llama_token tok, llama_pos pos, bool out) {
+            int32_t idx = b.n_tokens++;
+            b.token[idx]     = tok;
+            b.pos[idx]       = pos;
+            b.n_seq_id[idx]  = 1;
+            b.seq_id[idx][0] = 0;
+            b.logits[idx]    = out ? 1 : 0;
+        };
+        auto prefill_tokens = [&](const llama_tokens & toks, int32_t n_prefill, double & pp_tok_s, double & pp_uniq_exp, int32_t & pp_skips) -> bool {
+            llama_memory_clear(llama_get_memory(ctx), true);
+            llama_zaya_sf_configure(ctx, 0, 0, telemetry);
+            const int32_t n_ub = std::min<int32_t>(512, std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx)));
+            llama_batch b = llama_batch_init(n_ub, 0, 1);
+            int64_t t0 = ggml_time_us();
+            double sum_exp = 0.0; int32_t n_chunks = 0; pp_skips = 0;
+            for (int32_t i = 0; i < n_prefill; i += n_ub) {
+                int32_t chunk = std::min(n_ub, n_prefill - i);
+                b.n_tokens = 0;
+                for (int32_t j = 0; j < chunk; ++j) {
+                    push_tok(b, toks[i + j], i + j, (i + j == n_prefill - 1));
+                }
+                if (llama_decode(ctx, b) != 0) {
+                    llama_batch_free(b);
+                    return false;
+                }
+                if (telemetry) {
+                    sum_exp += llama_zaya_sf_get_last_avg_unique_experts(ctx);
+                    pp_skips += llama_zaya_sf_get_last_skip_count(ctx);
+                    n_chunks++;
+                }
+            }
+            llama_synchronize(ctx);
+            int64_t t1 = ggml_time_us();
+            double dt_s = (t1 - t0) / 1e6;
+            pp_tok_s = dt_s > 0.0 ? (double) n_prefill / dt_s : 0.0;
+            pp_uniq_exp = n_chunks > 0 ? sum_exp / n_chunks : 0.0;
+            llama_batch_free(b);
+            return true;
+        };
+
+        std::lock_guard<std::mutex> lock(mutex_cache);
+        llama_tokens ptoks = common_tokenize(vocab, prompt, true, true);
+        if ((int32_t) ptoks.size() < 2) {
+            res->error(format_error_response("prompt too short", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const int32_t n_prompt = (int32_t) ptoks.size();
+
+        static std::vector<float> markov_bias;
+        markov_bias.resize((size_t) n_vocab);
+
+        auto run_ar_greedy = [&](int32_t n_gen, llama_tokens & out_toks, std::vector<float> & margins,
+                                 std::vector<std::vector<float>> * save_logits,
+                                 double & pp_tps, double & eff_tps, double & step_ms_avg,
+                                 double & avg_exp, double & skip_pct) -> bool {
+            double pp_exp = 0.0; int32_t pp_sk = 0;
+            if (!prefill_tokens(ptoks, n_prompt, pp_tps, pp_exp, pp_sk)) return false;
+            out_toks.clear(); margins.clear();
+            if (save_logits) save_logits->clear();
+            llama_batch b = llama_batch_init(1, 0, 1);
+            llama_pos pos = n_prompt;
+            double sum_exp = 0.0; int32_t sum_skips = 0;
+            int64_t t0 = ggml_time_us();
+            for (int32_t step = 0; step < n_gen; ++step) {
+                const float * lg = llama_get_logits_ith(ctx, -1);
+                if (!lg) { llama_batch_free(b); return false; }
+                if (save_logits) save_logits->emplace_back(lg, lg + n_vocab);
+                llama_token tok = 0; float mg = 0.0f;
+                argmax_top2(lg, tok, mg);
+                out_toks.push_back(tok);
+                margins.push_back(mg);
+                if (step + 1 == n_gen) break;
+                b.n_tokens = 0;
+                push_tok(b, tok, pos++, true);
+                if (llama_decode(ctx, b) != 0) { llama_batch_free(b); return false; }
+                if (telemetry) {
+                    sum_exp += llama_zaya_sf_get_last_avg_unique_experts(ctx);
+                    sum_skips += llama_zaya_sf_get_last_skip_count(ctx);
+                }
+            }
+            llama_synchronize(ctx);
+            int64_t t1 = ggml_time_us();
+            int32_t n_steps = std::max(1, (int32_t) out_toks.size() - 1);
+            double dt_ms = (t1 - t0) / 1000.0;
+            step_ms_avg = dt_ms / n_steps;
+            eff_tps = dt_ms > 0.0 ? (double) out_toks.size() * 1000.0 / dt_ms : 0.0;
+            avg_exp = telemetry ? sum_exp / n_steps : 0.0;
+            skip_pct = telemetry ? (100.0 * sum_skips / (40.0 * n_steps)) : 0.0;
+            llama_batch_free(b);
+            return true;
+        };
+
+        auto draft_from_canvas = [&](llama_token anchor_tok, int32_t n_accept_prev, std::vector<llama_token> & next_drafts, int32_t n_want, int64_t & markov_us) {
+            next_drafts.clear();
+            const float * dlogits = llama_zaya_sf_get_draft_logits(ctx);
+            if (!dlogits || n_want <= 0) return;
+            const float inv_t = draft_temp > 0.0f ? (1.0f / draft_temp) : 1.0f;
+            llama_token prev = anchor_tok;
+            int64_t tm0 = ggml_time_us();
+            for (int32_t d = 0; d < n_want; ++d) {
+                int32_t row = std::clamp(n_accept_prev + mask_offset + d, 0, n_mask - 1);
+                const float * base = dlogits + (size_t) row * (size_t) n_vocab;
+                if (use_markov && llama_zaya_sf_markov_bias(ctx, prev, markov_bias.data())) {
+                    float best = -1e30f; llama_token bid = 0;
+                    for (int32_t i = 0; i < n_vocab; ++i) {
+                        float v = (base[i] + markov_bias[i]) * inv_t;
+                        if (v > best) { best = v; bid = i; }
+                    }
+                    prev = bid;
+                } else {
+                    float best = -1e30f; llama_token bid = 0;
+                    for (int32_t i = 0; i < n_vocab; ++i) {
+                        float v = base[i] * inv_t;
+                        if (v > best) { best = v; bid = i; }
+                    }
+                    prev = bid;
+                }
+                next_drafts.push_back(prev);
+            }
+            markov_us += (ggml_time_us() - tm0);
+        };
+
+        auto run_sf_greedy = [&](int32_t n_gen, bool is_double, llama_tokens & out_toks,
+                                 double & pp_tps, double & eff_tps, double & mean_acc,
+                                 double & step_ms_avg, double & avg_exp, double & skip_pct,
+                                 double & markov_ms_avg, int32_t & n_steps_out) -> bool {
+            double pp_exp = 0.0; int32_t pp_sk = 0;
+            // Prefill all prompt tokens EXCEPT the last token (which becomes anchor of step 0)
+            if (!prefill_tokens(ptoks, n_prompt - 1, pp_tps, pp_exp, pp_sk)) return false;
+            if (!llama_zaya_sf_configure(ctx, n_verify, n_mask, telemetry)) return false;
+            out_toks.clear();
+            llama_pos pos = n_prompt - 1;
+            llama_token anchor = ptoks[n_prompt - 1];
+            std::vector<llama_token> drafts(n_verify - 1, anchor);
+            llama_batch b = llama_batch_init(n_verify + n_mask, 0, 1);
+            int32_t n_steps = 0, total_acc_drafts = 0;
+            double sum_exp = 0.0; int32_t sum_skips = 0, total_tokens_run = 0;
+            int64_t markov_us = 0;
+            int64_t t0 = ggml_time_us();
+
+            while ((int32_t) out_toks.size() < n_gen) {
+                b.n_tokens = 0;
+                // Verify block: [anchor, draft_0 .. draft_{V-2}] at pos .. pos+V-1
+                push_tok(b, anchor, pos, true);
+                for (int32_t j = 0; j < n_verify - 1; ++j) {
+                    push_tok(b, drafts[j], pos + 1 + j, true);
+                }
+                if (!is_double) {
+                    // Single-forward shared mask canvas: batch positions pos+V .. pos+V+M-1 (monotonic for batch_allocr);
+                    // llm_graph_input_pos shifts RoPE positions of mask rows back to pos+1 .. pos+M
+                    for (int32_t m = 0; m < n_mask; ++m) {
+                        push_tok(b, mask_tok, pos + n_verify + m, false);
+                    }
+                } else {
+                    llama_zaya_sf_configure(ctx, n_verify, 0, telemetry);
+                }
+
+                if (llama_decode(ctx, b) != 0) { llama_batch_free(b); return false; }
+                llama_synchronize(ctx);
+                if (telemetry) {
+                    sum_exp += llama_zaya_sf_get_last_avg_unique_experts(ctx);
+                    sum_skips += llama_zaya_sf_get_last_skip_count(ctx);
+                    total_tokens_run += b.n_tokens;
+                }
+
+                // Exact greedy verification across verify rows 0 .. V-1
+                int32_t n_accept = 1; // anchor is always accepted
+                llama_token next_tok = 0; float mg = 0.0f;
+                for (int32_t j = 0; j < n_verify; ++j) {
+                    const float * lg = llama_get_logits_ith(ctx, j);
+                    argmax_top2(lg, next_tok, mg);
+                    out_toks.push_back(next_tok);
+                    if ((int32_t) out_toks.size() >= n_gen) { n_accept = j + 1; break; }
+                    if (j < n_verify - 1) {
+                        if (next_tok == drafts[j]) {
+                            n_accept = j + 2;
+                            total_acc_drafts++;
+                        } else {
+                            n_accept = j + 1;
+                            break;
+                        }
+                    } else {
+                        n_accept = n_verify;
+                    }
+                }
+
+                // Rewind KV + CCA conv/v-del state to pos + n_accept
+                if (!is_double) {
+                    llama_zaya_sf_commit(ctx, n_accept, pos);
+                } else {
+                    llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + n_accept, -1);
+                }
+                pos += n_accept;
+                n_steps++;
+                anchor = next_tok;
+
+                if ((int32_t) out_toks.size() < n_gen) {
+                    if (!is_double) {
+                        draft_from_canvas(anchor, n_accept, drafts, n_verify - 1, markov_us);
+                    } else {
+                        // Double-forward second pass: [anchor] + M mask rows at pos .. pos+M
+                        llama_zaya_sf_configure(ctx, 1, n_mask, telemetry);
+                        b.n_tokens = 0;
+                        push_tok(b, anchor, pos, true);
+                        for (int32_t m = 0; m < n_mask; ++m) push_tok(b, mask_tok, pos + 1 + m, false);
+                        if (llama_decode(ctx, b) != 0) { llama_batch_free(b); return false; }
+                        llama_synchronize(ctx);
+                        draft_from_canvas(anchor, 0, drafts, n_verify - 1, markov_us);
+                        llama_zaya_sf_commit(ctx, 1, pos);
+                    }
+                }
+                if (anchor == eos_tok) break;
+            }
+            int64_t t1 = ggml_time_us();
+            double dt_ms = (t1 - t0) / 1000.0;
+            n_steps_out = n_steps;
+            step_ms_avg = n_steps > 0 ? dt_ms / n_steps : 0.0;
+            eff_tps = dt_ms > 0.0 ? (double) out_toks.size() * 1000.0 / dt_ms : 0.0;
+            mean_acc = n_steps > 0 ? (double) total_acc_drafts / n_steps : 0.0;
+            avg_exp = (telemetry && n_steps > 0) ? sum_exp / n_steps : 0.0;
+            skip_pct = (telemetry && total_tokens_run > 0) ? (100.0 * sum_skips / (40.0 * total_tokens_run)) : 0.0;
+            markov_ms_avg = n_steps > 0 ? (markov_us / 1000.0) / n_steps : 0.0;
+            llama_batch_free(b);
+            return true;
+        };
+
+        json out;
+        out["mode"] = mode;
+        out["n_prompt"] = n_prompt;
+        out["n_verify"] = n_verify;
+        out["n_mask"] = n_mask;
+        out["draft_temp"] = draft_temp;
+        out["use_markov"] = use_markov;
+        out["mask_offset"] = mask_offset;
+
+        if (mode == "ar") {
+            llama_tokens toks; std::vector<float> margins;
+            double pp_tps = 0, eff_tps = 0, step_ms = 0, avg_exp = 0, skip_pct = 0;
+            if (!run_ar_greedy(n_predict, toks, margins, nullptr, pp_tps, eff_tps, step_ms, avg_exp, skip_pct)) {
+                res->error(format_error_response("AR run failed", ERROR_TYPE_SERVER));
+                return res;
+            }
+            out["pp_tok_s"] = pp_tps;
+            out["effective_tok_s"] = eff_tps;
+            out["step_ms"] = step_ms;
+            out["mean_accepted_tokens"] = 0.0;
+            out["avg_unique_experts_per_layer"] = avg_exp;
+            out["skip_expert_pct"] = skip_pct;
+            out["n_generated"] = (int32_t) toks.size();
+            out["content"] = tokens_to_str(vocab, toks);
+        } else if (mode == "parity_tier1") {
+            // Compare raw verify-row logits against AR logits at identical prefixes + test partial CCA rewind
+            llama_tokens ar_toks; std::vector<float> margins; std::vector<std::vector<float>> ar_logits;
+            double pp_tps = 0, eff_tps = 0, step_ms = 0, avg_exp = 0, skip_pct = 0;
+            if (!run_ar_greedy(n_verify + 1, ar_toks, margins, &ar_logits, pp_tps, eff_tps, step_ms, avg_exp, skip_pct)) {
+                res->error(format_error_response("Tier1 AR ref failed", ERROR_TYPE_SERVER));
+                return res;
+            }
+            // Re-prefill prefix [0 .. n_prompt - 2], then run ONE single_forward(V, M) with [anchor, ar_toks[0..V-2], masks]
+            double pp_exp = 0; int32_t pp_sk = 0;
+            if (!prefill_tokens(ptoks, n_prompt - 1, pp_tps, pp_exp, pp_sk)) {
+                res->error(format_error_response("Tier1 prefill failed", ERROR_TYPE_SERVER));
+                return res;
+            }
+            if (!llama_zaya_sf_configure(ctx, n_verify, n_mask, telemetry)) {
+                res->error(format_error_response("Tier1 sf_configure failed", ERROR_TYPE_SERVER));
+                return res;
+            }
+            llama_batch b = llama_batch_init(n_verify + n_mask, 0, 1);
+            b.n_tokens = 0;
+            llama_pos p0 = n_prompt - 1;
+            push_tok(b, ptoks[n_prompt - 1], p0, true);
+            for (int32_t j = 0; j < n_verify - 1; ++j) push_tok(b, ar_toks[j], p0 + 1 + j, true);
+            for (int32_t m = 0; m < n_mask; ++m) push_tok(b, mask_tok, p0 + n_verify + m, false);
+            if (llama_decode(ctx, b) != 0) {
+                llama_batch_free(b);
+                res->error(format_error_response("Tier1 sf decode failed", ERROR_TYPE_SERVER));
+                return res;
+            }
+            llama_synchronize(ctx);
+            double min_cs = 1.0;
+            json per_row = json::array();
+            for (int32_t j = 0; j < n_verify; ++j) {
+                double cs = cos_sim(ar_logits[j].data(), llama_get_logits_ith(ctx, j));
+                min_cs = std::min(min_cs, cs);
+                per_row.push_back(cs);
+            }
+            // Test partial CCA + KV rewind at k = min(3, n_verify - 1)
+            int32_t k_rw = std::min(3, std::max(1, n_verify - 1));
+            llama_zaya_sf_commit(ctx, k_rw, p0);
+            llama_zaya_sf_configure(ctx, 0, 0, telemetry);
+            b.n_tokens = 0;
+            push_tok(b, ar_toks[k_rw - 1], p0 + k_rw, true);
+            double rw_cs = 0.0;
+            if (llama_decode(ctx, b) == 0) {
+                llama_synchronize(ctx);
+                const float * lg_rw = llama_get_logits_ith(ctx, -1);
+                if (lg_rw) rw_cs = cos_sim(ar_logits[k_rw].data(), lg_rw);
+            }
+            llama_batch_free(b);
+            out["min_cos_sim"] = min_cs;
+            out["per_row_cos_sim"] = per_row;
+            out["rewind_k"] = k_rw;
+            out["rewind_cos_sim"] = rw_cs;
+            out["pass"] = (min_cs > 0.9999 && rw_cs > 0.9999);
+        } else if (mode == "parity_tier2") {
+            llama_tokens ar_toks, sf_toks; std::vector<float> margins;
+            double pp1 = 0, tps1 = 0, ms1 = 0, e1 = 0, s1 = 0;
+            double pp2 = 0, tps2 = 0, macc = 0, ms2 = 0, e2 = 0, s2 = 0, mkms = 0; int32_t nst = 0;
+            if (!run_ar_greedy(n_predict, ar_toks, margins, nullptr, pp1, tps1, ms1, e1, s1)) {
+                res->error(format_error_response("Tier2 AR failed", ERROR_TYPE_SERVER));
+                return res;
+            }
+            if (!run_sf_greedy(n_predict, false, sf_toks, pp2, tps2, macc, ms2, e2, s2, mkms, nst)) {
+                res->error(format_error_response("Tier2 SF failed", ERROR_TYPE_SERVER));
+                return res;
+            }
+            int32_t first_div = -1;
+            float div_margin = -1.0f;
+            int32_t ar_d = -1, sf_d = -1;
+            size_t n_cmp = std::min(ar_toks.size(), sf_toks.size());
+            for (size_t i = 0; i < n_cmp; ++i) {
+                if (ar_toks[i] != sf_toks[i]) {
+                    first_div = (int32_t) i;
+                    div_margin = margins[i];
+                    ar_d = ar_toks[i];
+                    sf_d = sf_toks[i];
+                    break;
+                }
+            }
+            out["exact_match"] = (first_div == -1 && ar_toks.size() == sf_toks.size());
+            out["first_div_idx"] = first_div;
+            out["div_top2_margin"] = div_margin;
+            out["div_ar_tok"] = ar_d;
+            out["div_sf_tok"] = sf_d;
+            out["ar_tok_s"] = tps1;
+            out["sf_tok_s"] = tps2;
+            out["mean_accepted_tokens"] = macc;
+            out["n_generated"] = (int32_t) sf_toks.size();
+        } else {
+            bool is_double = (mode == "double_forward");
+            llama_tokens sf_toks;
+            double pp_tps = 0, eff_tps = 0, macc = 0, step_ms = 0, avg_exp = 0, skip_pct = 0, mkms = 0; int32_t nst = 0;
+            if (!run_sf_greedy(n_predict, is_double, sf_toks, pp_tps, eff_tps, macc, step_ms, avg_exp, skip_pct, mkms, nst)) {
+                res->error(format_error_response("SF run failed", ERROR_TYPE_SERVER));
+                return res;
+            }
+            out["pp_tok_s"] = pp_tps;
+            out["effective_tok_s"] = eff_tps;
+            out["mean_accepted_tokens"] = macc;
+            out["step_ms"] = step_ms;
+            out["markov_ms_per_step"] = mkms;
+            out["avg_unique_experts_per_layer"] = avg_exp;
+            out["skip_expert_pct"] = skip_pct;
+            out["n_steps"] = nst;
+            out["n_generated"] = (int32_t) sf_toks.size();
+            out["content"] = tokens_to_str(vocab, sf_toks);
+        }
+
+        res->ok(std::move(out));
         return res;
     };
 

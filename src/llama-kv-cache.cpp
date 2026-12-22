@@ -1846,6 +1846,12 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // ZAYA1.5 single_forward: trailing bidir_tail rows attend causally to prefix+anchor and bidirectionally among themselves,
+    // completely isolated from unverified draft verify[1..n_verify-1] cells
+    int32_t bidir_tail;
+
+    const llama_kv_cache::slot_info * sinfo;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1898,10 +1904,16 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const auto & cells = v_cells.at(seq_to_stream[seq_id]);
 
             // shared mask rows: every query of the sequence uses the row of its first token
-            const uint32_t iq = args.block_uniform ? seq_first[seq_id] : i;
+            // ZAYA1.5 single_forward: verify rows [0..n_ver-1] exclude mask cells;
+            // mask rows [n_ver..n_tps-1] attend to committed prefix+anchor+mask cells, excluding unverified verify[1..n_ver-1]
+            const int64_t n_ver = (args.bidir_tail > 0 && args.bidir_tail < n_tps) ? (n_tps - args.bidir_tail) : n_tps;
+            const bool is_bidir = args.bidir_tail > 0 && ii >= (uint32_t) n_ver;
+            const bool use_cell_iso = args.bidir_tail > 0 && args.sinfo != nullptr && n_ver < n_tps && s < args.sinfo->n_stream();
+            const uint32_t iq = is_bidir ? (s*n_tps + n_tps - 1) : (args.block_uniform ? seq_first[seq_id] : i);
 
                   llama_pos p0 = -1;
             const llama_pos p1 = ubatch->pos[iq];
+            const llama_pos p_anc = ubatch->pos[s*n_tps];
 
             // for M-RoPE
             const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
@@ -1919,7 +1931,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             auto & idxs = seq_idxs[seq_id];
 
-            if (!alibi) {
+            if (!alibi && args.bidir_tail == 0) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
@@ -1941,7 +1953,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 uint32_t c = jj;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
-                if (!alibi) {
+                if (!alibi && args.bidir_tail == 0) {
                     if (prev) {
                         if (jj >= idxs.size()) {
                             break;
@@ -1963,9 +1975,42 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     goto skip;
                 }
 
+                if (use_cell_iso) {
+                    const auto & idxs_s = args.sinfo->idxs[s];
+                    bool is_draft_cell = false;
+                    bool is_mask_cell  = false;
+                    for (int64_t t = 1; t < n_ver; ++t) {
+                        if (idxs_s[t] == (uint32_t) j) { is_draft_cell = true; break; }
+                    }
+                    if (!is_draft_cell) {
+                        for (int64_t t = n_ver; t < n_tps; ++t) {
+                            if (idxs_s[t] == (uint32_t) j) { is_mask_cell = true; break; }
+                        }
+                    }
+                    if (!is_bidir && is_mask_cell) {
+                        goto skip;
+                    }
+                    if (is_bidir && is_draft_cell) {
+                        goto skip;
+                    }
+                    if (is_bidir && is_mask_cell) {
+                        data[idst + c] = mask_keep;
+                        continue;
+                    }
+                    if (is_bidir) {
+                        // committed prefix + anchor only
+                        p0 = cells.pos_get(j);
+                        if (p0 > p_anc) {
+                            goto skip;
+                        }
+                        data[idst + c] = mask_keep;
+                        continue;
+                    }
+                }
+
                 p0 = cells.pos_get(j);
 
-                if (!alibi) {
+                if (!alibi && args.bidir_tail == 0) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
                         if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
@@ -2054,7 +2099,20 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, const slot_info * sinfo) const {
+    if (attn_mask.bidir_tail > 0 && sinfo != nullptr && sinfo->n_stream() > 0) {
+        const uint32_t n_tps = ubatch->n_tokens / sinfo->n_stream();
+        if (n_tps > (uint32_t) attn_mask.bidir_tail) {
+            const uint32_t n_ver = n_tps - (uint32_t) attn_mask.bidir_tail;
+            zaya_sf_mask_cells.clear();
+            zaya_sf_mask_cells.reserve(attn_mask.bidir_tail);
+            for (uint32_t t = n_ver; t < n_tps; ++t) {
+                zaya_sf_mask_cells.push_back(sinfo->idxs[0][t]);
+            }
+        }
+    } else {
+        zaya_sf_mask_cells.clear();
+    }
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2113,6 +2171,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.bidir_tail       =*/ attn_mask.bidir_tail,
+            /*.sinfo            =*/ sinfo,
         };
 
         if (dst->type == GGML_TYPE_F16) {
@@ -3415,7 +3475,25 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 }
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, &sinfos[i_cur]);
+}
+
+void llama_kv_cache::zaya_rm_mask_cells(llama_seq_id seq_id) {
+    if (zaya_sf_mask_cells.empty() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return;
+    }
+    const uint32_t s = seq_to_stream[seq_id];
+    auto & cells = v_cells[s];
+    auto & head  = v_heads[s];
+    for (uint32_t idx : zaya_sf_mask_cells) {
+        if (idx < cells.size() && !cells.is_empty(idx)) {
+            cells.rm(idx);
+            if (idx < head) {
+                head = idx;
+            }
+        }
+    }
+    zaya_sf_mask_cells.clear();
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

@@ -270,6 +270,16 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
         if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ || !has_embd) {
+            if (zaya_mask_count > 0 && n_pos_per_embd == 1 && n_tokens > zaya_mask_count) {
+                const int64_t n_ver = n_tokens - zaya_mask_count;
+                const int32_t shift = (int32_t) (n_ver - 1);
+                std::vector<llama_pos> tmp(ubatch->pos, ubatch->pos + n_tokens);
+                for (int64_t i = n_ver; i < n_tokens; ++i) {
+                    tmp[i] -= shift;
+                }
+                ggml_backend_tensor_set(pos, tmp.data(), 0, n_tokens*ggml_element_size(pos));
+                return;
+            }
             ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
             return;
         }
@@ -1809,6 +1819,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
+    zaya_sf          (params.zaya_sf),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -3102,6 +3113,10 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
 
 ggml_tensor * llm_graph_context::build_inp_pos() const {
     auto inp = std::make_unique<llm_graph_input_pos>(hparams.n_pos_per_embd(), hparams.rope_section_order);
+    if (zaya_sf && zaya_sf->n_mask > 0 && ubatch.n_seqs == 1 &&
+        ubatch.n_seq_tokens == (uint32_t) (zaya_sf->n_verify + zaya_sf->n_mask)) {
+        inp->zaya_mask_count = zaya_sf->n_mask;
+    }
 
     auto & cur = inp->pos;
 

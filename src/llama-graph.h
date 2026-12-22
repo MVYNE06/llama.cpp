@@ -200,6 +200,10 @@ public:
 
     const uint32_t n_pos_per_embd = 1;
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
+
+    // ZAYA1.5 single_forward: shift the trailing mask canvas RoPE positions back by (n_verify - 1)
+    // so llama_batch_allocr sees monotonically increasing positions while RoPE sees pos+1..pos+M
+    int32_t zaya_mask_count = 0;
 };
 
 // temperature tuning, used by llama4
@@ -399,6 +403,9 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // ZAYA1.5 single_forward: trailing bidir_tail rows attend causally to prefix+verify and bidirectionally among themselves
+    int32_t bidir_tail = 0;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -887,6 +894,16 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+struct llama_zaya_sf_state {
+    int32_t n_verify = 0;
+    int32_t n_mask   = 0;
+    bool telemetry_enabled = false;
+    std::vector<ggml_tensor *> r_snap;
+    std::vector<ggml_tensor *> s_snap;
+    ggml_tensor * draft_logits_tensor = nullptr;
+    std::vector<ggml_tensor *> exp_ids;
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -910,6 +927,7 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    llama_zaya_sf_state * zaya_sf = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1007,6 +1025,9 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            ((zaya_sf ? zaya_sf->n_mask : 0) == (other.zaya_sf ? other.zaya_sf->n_mask : 0)) &&
+            ((zaya_sf ? zaya_sf->n_verify : 0) == (other.zaya_sf ? other.zaya_sf->n_verify : 0)) &&
+            ((zaya_sf ? zaya_sf->telemetry_enabled : false) == (other.zaya_sf ? other.zaya_sf->telemetry_enabled : false)) &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1189,6 +1210,7 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+    llama_zaya_sf_state * zaya_sf;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

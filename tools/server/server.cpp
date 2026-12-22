@@ -230,6 +230,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/v1/systemone",             ex_wrapper(routes.post_systemone));
     ctx_http.post("/tokenize",                 ex_wrapper(routes.post_tokenize));
     ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));
+    ctx_http.post("/zaya/diffusion",           ex_wrapper(routes.post_zaya_diffusion));
     ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
     // token counting
     ctx_http.post("/chat/completions/input_tokens",    ex_wrapper(routes.post_chat_completions_tok));
