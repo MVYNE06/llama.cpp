@@ -5936,6 +5936,14 @@ bool llama_context::zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool ena
     const bool markov_on_cpu = model.dspark_markov_w1 && model.dspark_markov_w2 &&
         (!model.dspark_markov_w1->buffer || ggml_backend_buffer_is_host(model.dspark_markov_w1->buffer)) &&
         (!model.dspark_markov_w2->buffer || ggml_backend_buffer_is_host(model.dspark_markov_w2->buffer));
+    if (model.dspark_markov_w1 && model.dspark_markov_w2 && !markov_on_cpu) {
+        LLAMA_LOG_WARN("%s: ZAYA1.5 Markov heads NOT on host CPU! w1_buf=%s (host=%d) w2_buf=%s (host=%d)\n",
+            __func__,
+            model.dspark_markov_w1->buffer ? ggml_backend_buffer_name(model.dspark_markov_w1->buffer) : "null",
+            model.dspark_markov_w1->buffer ? (int) ggml_backend_buffer_is_host(model.dspark_markov_w1->buffer) : -1,
+            model.dspark_markov_w2->buffer ? ggml_backend_buffer_name(model.dspark_markov_w2->buffer) : "null",
+            model.dspark_markov_w2->buffer ? (int) ggml_backend_buffer_is_host(model.dspark_markov_w2->buffer) : -1);
+    }
     zaya_sf_markov_ctx.reset();
     zaya_sf_markov_allocr.reset();
     zaya_sf_markov_gf = nullptr;

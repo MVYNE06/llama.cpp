@@ -1380,7 +1380,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 buft_list = buft_list_input;
                 break;
             case LLM_TENSOR_LAYER_OUTPUT:
-                if (tn.arch == LLM_ARCH_ZAYA1 &&
+                if (hparams.zaya_markov_rank > 0 &&
                     (tn.tensor == LLM_TENSOR_DSPARK_MARKOV_W1 || tn.tensor == LLM_TENSOR_DSPARK_MARKOV_W2)) {
                     buft_list = buft_list_cpu;
                 } else {
@@ -1426,7 +1426,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         if (!buft) {
-            if (tn.arch == LLM_ARCH_ZAYA1 &&
+            if (hparams.zaya_markov_rank > 0 &&
                 (tn.tensor == LLM_TENSOR_DSPARK_MARKOV_W1 || tn.tensor == LLM_TENSOR_DSPARK_MARKOV_W2)) {
                 buft = ggml_backend_cpu_buffer_type();
             } else {
