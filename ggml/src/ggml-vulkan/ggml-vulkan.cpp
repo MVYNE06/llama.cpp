@@ -9721,6 +9721,45 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
             folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[2]);
             break;
         case VK_MUL_MAT_MAT:
+            // On AMD GCN (Vega 7 / gfx90c, int dot: 0), q8_0 small-N (9..16) exceeds mul_mat_vec_max_cols (8)
+            // and falls into wide mul_mm tiles (~84% empty). Chunking into <=8-col mul_mat_vec dispatches
+            // stays on native q8_0 MMV with zero f16 dequant and only 2 weight reads.
+            if (ctx->device->architecture == AMD_GCN &&
+                src0->type == GGML_TYPE_Q8_0 &&
+                dst->type == GGML_TYPE_F32 &&
+                dst->ne[0] <= 256 &&
+                dst->ne[1] > mul_mat_vec_max_cols && dst->ne[1] <= 16 &&
+                src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                src1->ne[2] == 1 && src1->ne[3] == 1 &&
+                !ctx->epilogue && ctx->num_additional_fused_ops == 0 && dst->src[2] == nullptr &&
+                ggml_vk_dim01_contiguous(src0) && ggml_vk_dim01_contiguous(src1) && ggml_vk_dim01_contiguous(dst)) {
+                const int64_t total_n = dst->ne[1];
+                for (int64_t col = 0; col < total_n; col += mul_mat_vec_max_cols) {
+                    const int64_t cur_n = std::min<int64_t>(mul_mat_vec_max_cols, total_n - col);
+                    ggml_tensor src1_c = *src1;
+                    ggml_tensor dst_c  = *dst;
+                    src1_c.view_src = src1->view_src ? src1->view_src : src1;
+                    dst_c.view_src  = dst->view_src  ? dst->view_src  : dst;
+                    const size_t s1_off = (size_t) col * src1->nb[1];
+                    const size_t d_off  = (size_t) col * dst->nb[1];
+                    src1_c.view_offs += s1_off;
+                    dst_c.view_offs  += d_off;
+                    src1_c.data = (char *) src1_c.data + s1_off;
+                    dst_c.data  = (char *) dst_c.data  + d_off;
+                    src1_c.ne[1] = cur_n;
+                    dst_c.ne[1]  = cur_n;
+                    dst_c.src[1] = &src1_c;
+                    ggml_tensor * node_ptr = &dst_c;
+                    ggml_cgraph tmp_g = {};
+                    tmp_g.nodes = &node_ptr;
+                    tmp_g.n_nodes = 1;
+                    ctx->prealloc_y_last_tensor_used = nullptr;
+                    ggml_vk_mul_mat_vec_q_f16(ctx, subctx, &tmp_g, 0);
+                }
+                ctx->prealloc_y_last_tensor_used = nullptr;
+                folded = true;
+                break;
+            }
             folded = ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
             break;
     }
