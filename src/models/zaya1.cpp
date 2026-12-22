@@ -325,6 +325,67 @@ ggml_tensor * llama_model_zaya1::graph::build_router_moe(const llama_model & mod
     ggml_tensor * skip   = ggml_view_2d(ctx0, scores, 1, n_rows, scores->nb[1], n_expert * ggml_element_size(scores));
     ggml_tensor * expert = ggml_argsort_top_k(ctx0, real, 1); // {1, n_rows}
     ggml_tensor * best   = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, real, 1, n_expert, n_rows), expert), 1, n_rows);
+
+    // Step 8B-1: Mask-Only DES (arXiv:2602.00879, modes 1 & 2, 100% lossless) + AcceptMoE (arXiv:2608.02989, mode 3)
+    const bool des_sf_active = zaya_sf && zaya_sf->des_mode > 0 && zaya_sf->n_mask > 0 &&
+                               n_rows == (int64_t)(zaya_sf->n_verify + zaya_sf->n_mask) &&
+                               zaya_sf->n_verify >= 1;
+    if (des_sf_active) {
+        const int64_t n_v = zaya_sf->n_verify;
+        const int64_t n_m = zaya_sf->n_mask;
+        const int32_t dmode = zaya_sf->des_mode;
+        // Hard one-hot for each row's argmax real expert: {n_expert, n_rows}
+        ggml_tensor * all_eq = ggml_step(ctx0, ggml_scale_bias(ctx0, ggml_sub(ctx0, real, best), 1.0f, 1e-5f));
+        if (dmode == 1 || dmode == 2) {
+            // Modes 1 & 2: Verify rows 0..V-1 are UNTOUCHED (100% bit-identical to mode 0).
+            ggml_tensor * v_exp  = ggml_cont(ctx0, ggml_view_2d(ctx0, expert, 1, n_v, expert->nb[1], 0));
+            ggml_tensor * v_eq   = ggml_cont(ctx0, ggml_view_2d(ctx0, all_eq, n_expert, n_v, all_eq->nb[1], 0));
+            ggml_tensor * v_cnt  = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, v_eq))), n_expert, 1);
+            ggml_tensor * allow  = ggml_clamp(ctx0, v_cnt, 0.0f, 1.0f); // {n_expert, 1} in {0,1}
+            if (dmode == 2) {
+                // Allow verify coreset PLUS the single highest-voted non-coreset mask expert
+                ggml_tensor * m_eq    = ggml_cont(ctx0, ggml_view_2d(ctx0, all_eq, n_expert, n_m, all_eq->nb[1], (size_t) n_v * all_eq->nb[1]));
+                ggml_tensor * m_votes = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, m_eq))), n_expert, 1);
+                // Zero out experts already in verify coreset
+                ggml_tensor * non_core = ggml_mul(ctx0, m_votes, ggml_scale_bias(ctx0, allow, -1.0f, 1.0f));
+                ggml_tensor * p1_idx   = ggml_argsort_top_k(ctx0, non_core, 1); // {1, 1}
+                ggml_tensor * p1_max   = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, non_core, 1, n_expert, 1), p1_idx), 1, 1);
+                // Only add if max non-coreset vote > 0
+                ggml_tensor * p1_has   = ggml_step(ctx0, p1_max);
+                ggml_tensor * p1_eq    = ggml_mul(ctx0, ggml_step(ctx0, ggml_scale_bias(ctx0, ggml_sub(ctx0, non_core, p1_max), 1.0f, 1e-5f)), p1_has);
+                allow = ggml_clamp(ctx0, ggml_add(ctx0, allow, p1_eq), 0.0f, 1.0f);
+            }
+            ggml_tensor * m_real = ggml_cont(ctx0, ggml_view_2d(ctx0, real, n_expert, n_m, real->nb[1], (size_t) n_v * real->nb[1]));
+            ggml_tensor * m_bias = ggml_scale_bias(ctx0, allow, 1e9f, -1e9f); // 0 if allowed, -1e9 otherwise
+            ggml_tensor * m_exp  = ggml_argsort_top_k(ctx0, ggml_add(ctx0, m_real, m_bias), 1); // {1, M}
+            expert = ggml_concat(ctx0, v_exp, m_exp, 1);
+        } else if (dmode == 3) {
+            // Mode 3 (AcceptMoE turbo): verify[0] anchor is EXACT; rows 1..V+M-1 capped to {e_0, e_1} (<=2 experts/layer total)
+            ggml_tensor * probs_real = ggml_cont(ctx0, ggml_view_2d(ctx0, probs, n_expert, n_rows, probs->nb[1], 0));
+            ggml_tensor * e0_exp = ggml_cont(ctx0, ggml_view_2d(ctx0, expert, 1, 1, expert->nb[1], 0));
+            ggml_tensor * e0_eq  = ggml_cont(ctx0, ggml_view_2d(ctx0, all_eq, n_expert, 1, all_eq->nb[1], 0)); // {n_expert, 1}
+            ggml_tensor * w_eq   = ggml_mul(ctx0, all_eq, probs_real);
+            // Weight verify rows 1..V-1 by 1.0, mask rows V..V+M-1 by 0.35
+            ggml_tensor * m_w = ggml_scale(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, w_eq, n_expert, n_m, w_eq->nb[1], (size_t) n_v * w_eq->nb[1])), 0.35f);
+            ggml_tensor * tail_votes = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, m_w))), n_expert, 1);
+            if (n_v > 1) {
+                ggml_tensor * v_tail = ggml_cont(ctx0, ggml_view_2d(ctx0, w_eq, n_expert, n_v - 1, w_eq->nb[1], (size_t) 1 * w_eq->nb[1]));
+                ggml_tensor * v_votes = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, v_tail))), n_expert, 1);
+                tail_votes = ggml_add(ctx0, tail_votes, v_votes);
+            }
+            // Zero out anchor expert e0
+            ggml_tensor * cand1 = ggml_mul(ctx0, tail_votes, ggml_scale_bias(ctx0, e0_eq, -1.0f, 1.0f));
+            ggml_tensor * e1_idx = ggml_argsort_top_k(ctx0, cand1, 1);
+            ggml_tensor * e1_max = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cand1, 1, n_expert, 1), e1_idx), 1, 1);
+            ggml_tensor * e1_eq  = ggml_mul(ctx0, ggml_step(ctx0, ggml_scale_bias(ctx0, ggml_sub(ctx0, cand1, e1_max), 1.0f, 1e-5f)), ggml_step(ctx0, e1_max));
+            ggml_tensor * allow  = ggml_clamp(ctx0, ggml_add(ctx0, e0_eq, e1_eq), 0.0f, 1.0f);
+            ggml_tensor * t_real = ggml_cont(ctx0, ggml_view_2d(ctx0, real, n_expert, n_rows - 1, real->nb[1], (size_t) 1 * real->nb[1]));
+            ggml_tensor * t_bias = ggml_scale_bias(ctx0, allow, 1e9f, -1e9f);
+            ggml_tensor * t_exp  = ggml_argsort_top_k(ctx0, ggml_add(ctx0, t_real, t_bias), 1);
+            expert = ggml_concat(ctx0, e0_exp, t_exp, 1);
+        }
+        best = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, real, 1, n_expert, n_rows), expert), 1, n_rows);
+    }
     ggml_tensor * keep   = ggml_scale_bias(ctx0, ggml_step(ctx0, ggml_sub(ctx0, skip, best)), -1.0f, 1.0f);
     cb(keep, "router_keep", il);
 

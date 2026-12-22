@@ -897,6 +897,7 @@ class llm_graph_result;
 struct llama_zaya_sf_state {
     int32_t n_verify = 0;
     int32_t n_mask   = 0;
+    int32_t des_mode = 0; // 0=off, 1=mask_only_verify_coreset, 2=mask_only_plus_1_vote, 3=accept_moe_turbo
     bool telemetry_enabled = false;
     std::vector<ggml_tensor *> r_snap;
     std::vector<ggml_tensor *> s_snap;
@@ -1028,6 +1029,7 @@ struct llm_graph_params {
             h_nextn_src   == other.h_nextn_src   &&
             ((zaya_sf ? zaya_sf->n_mask : 0) == (other.zaya_sf ? other.zaya_sf->n_mask : 0)) &&
             ((zaya_sf ? zaya_sf->n_verify : 0) == (other.zaya_sf ? other.zaya_sf->n_verify : 0)) &&
+            ((zaya_sf ? zaya_sf->des_mode : 0) == (other.zaya_sf ? other.zaya_sf->des_mode : 0)) &&
             ((zaya_sf ? zaya_sf->telemetry_enabled : false) == (other.zaya_sf ? other.zaya_sf->telemetry_enabled : false)) &&
             model == other.model &&
             gtype == other.gtype &&

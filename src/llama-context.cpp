@@ -3361,6 +3361,11 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 32u*model.hparams.n_layer_all;
     }
 
+    // ZAYA1.5 single_forward DES / AcceptMoE adds per-layer coreset/voting nodes.
+    if (model.arch == LLM_ARCH_ZAYA1) {
+        res += 48u*model.hparams.n_layer_all;
+    }
+
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
     // models with few tensors per layer (e.g. fused QKV)
@@ -5771,6 +5776,16 @@ llama_token llama_context::zaya_sf_get_mask_token_id() const {
     return (llama_token) (model.hparams.zaya_mask_token_id > 0 ? model.hparams.zaya_mask_token_id : 4);
 }
 
+void llama_context::zaya_sf_set_des_mode(int32_t des_mode) {
+    if (model.arch != LLM_ARCH_ZAYA1) {
+        return;
+    }
+    const int32_t clamped = std::clamp(des_mode, 0, 3);
+    if (zaya_sf.des_mode != clamped) {
+        zaya_sf.des_mode = clamped;
+    }
+}
+
 void llama_context::zaya_sf_set_telemetry(bool enable) {
     if (model.arch != LLM_ARCH_ZAYA1) {
         return;
@@ -6171,6 +6186,9 @@ bool llama_zaya_sf_markov_bias_subset(struct llama_context * ctx, llama_token pr
 }
 void llama_zaya_sf_set_telemetry(struct llama_context * ctx, bool enable) {
     if (ctx) ctx->zaya_sf_set_telemetry(enable);
+}
+void llama_zaya_sf_set_des_mode(struct llama_context * ctx, int32_t des_mode) {
+    if (ctx) ctx->zaya_sf_set_des_mode(des_mode);
 }
 double llama_zaya_sf_get_last_avg_unique_experts(const struct llama_context * ctx) {
     return ctx ? ctx->zaya_sf_get_last_avg_unique_experts() : 0.0;

@@ -6952,6 +6952,8 @@ void server_routes::init_routes() {
         const bool    telemetry     = body.value("telemetry", true);
         const bool    use_markov    = body.value("use_markov", true);
         const int32_t mask_offset   = body.value("mask_offset", 0);
+        const int32_t des_mode      = body.value("des_mode", 0);
+        llama_zaya_sf_set_des_mode(ctx, des_mode);
         const int32_t n_vocab       = llama_vocab_n_tokens(vocab);
         const llama_token mask_tok  = llama_zaya_sf_get_mask_token_id(ctx);
         const llama_token eos_tok   = llama_vocab_eos(vocab);
