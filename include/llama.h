@@ -1757,7 +1757,9 @@ extern "C" {
     LLAMA_API bool     llama_zaya_sf_configure(struct llama_context * ctx, int32_t n_verify, int32_t n_mask, bool enable_telemetry);
     LLAMA_API bool     llama_zaya_sf_commit(struct llama_context * ctx, int32_t n_accept, llama_pos pos_start);
     LLAMA_API float *  llama_zaya_sf_get_draft_logits(struct llama_context * ctx);
+    LLAMA_API float *  llama_zaya_sf_compute_draft_logits(struct llama_context * ctx, const int32_t * mask_rows, int32_t n_rows);
     LLAMA_API bool     llama_zaya_sf_markov_bias(struct llama_context * ctx, llama_token prev_token, float * out_bias);
+    LLAMA_API bool     llama_zaya_sf_markov_bias_subset(struct llama_context * ctx, llama_token prev_token, const int32_t * cand_ids, int32_t n_cand, float * out_bias);
     LLAMA_API void     llama_zaya_sf_set_telemetry(struct llama_context * ctx, bool enable);
     LLAMA_API double   llama_zaya_sf_get_last_avg_unique_experts(const struct llama_context * ctx);
     LLAMA_API int32_t  llama_zaya_sf_get_last_skip_count(const struct llama_context * ctx);

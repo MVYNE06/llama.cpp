@@ -901,6 +901,7 @@ struct llama_zaya_sf_state {
     std::vector<ggml_tensor *> r_snap;
     std::vector<ggml_tensor *> s_snap;
     ggml_tensor * draft_logits_tensor = nullptr;
+    ggml_tensor * mask_hidden_tensor  = nullptr;
     std::vector<ggml_tensor *> exp_ids;
 };
 

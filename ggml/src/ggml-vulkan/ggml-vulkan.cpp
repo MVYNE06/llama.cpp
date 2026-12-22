@@ -1428,7 +1428,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
-    if (device->vendor_id == VK_VENDOR_ID_AMD && device->properties.limits.maxComputeSharedMemorySize == 65536) {
+    if (device->vendor_id == VK_VENDOR_ID_AMD && device->properties.limits.maxComputeSharedMemorySize >= 32768) {
         if (device->architecture != AMD_GCN && n_rows >= 64 && hsk <= 128 && !result.q_in_regs) {
             // 30kb target for hsk > 64, 26kb for <= 64 due to smaller workgroup size
             // Values are guessed, tested on RDNA2
@@ -9589,6 +9589,13 @@ static bool ggml_vk_use_mul_mat_vec(const vk_device & device, const ggml_tensor 
         return false;
     }
 
+    // On AMD GCN (e.g. Vega 7 / gfx90c), mul_mat_vec for large q6_K vocab heads (M >= 65536) at N >= 6
+    // hits register pressure / multi-read cliffs slower than tiled mul_mm (e.g. N=8 took 106 ms vs N=16 94 ms,
+    // while N=4 is faster on mul_mat_vec at 45 ms vs 80 ms on mul_mm).
+    if (device->architecture == AMD_GCN && src0->type == GGML_TYPE_Q6_K && dst->ne[0] >= 65536 && dst->ne[1] >= 6) {
+        return false;
+    }
+
     return src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 ||
            src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type);
 }
@@ -10801,7 +10808,10 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids = dst->src[2];
-    return ids->ne[1] <= 8 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+    // On low-batch speculative MoE (e.g. ZAYA1.5 n=10..24), scalar iq4_xs tiled mul_mm collapses
+    // to ~45 GFLOPS/s (17x-28x slower than AR). Route small-batch iq4_xs through mul_mat_vec_id.
+    const int64_t max_n = (src0->type == GGML_TYPE_IQ4_XS) ? 24 : 8;
+    return ids->ne[1] <= max_n && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
 }
 
 bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {

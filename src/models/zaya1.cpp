@@ -418,11 +418,13 @@ llama_model_zaya1::graph::graph(const llama_model & model, const llm_graph_param
         cb(verify_logits, "result_output", -1);
         res->t_logits = verify_logits;
 
-        ggml_tensor * draft_logits = build_lora_mm(model.diffusion_output, h_mask);
-        cb(draft_logits, "zaya_draft_output", -1);
-        ggml_set_output(draft_logits);
-        ggml_build_forward_expand(gf, draft_logits);
-        zaya_sf->draft_logits_tensor = draft_logits;
+        // Verify-first slicing: expose final M mask hidden states ([n_embd, n_mask])
+        // and run diffusion_output.weight ONLY on the V-1 needed rows after verification.
+        cb(h_mask, "zaya_mask_hidden", -1);
+        ggml_set_output(h_mask);
+        ggml_build_forward_expand(gf, h_mask);
+        zaya_sf->mask_hidden_tensor = h_mask;
+        zaya_sf->draft_logits_tensor = nullptr;
     } else {
         res->t_embd = cur;
 
@@ -431,6 +433,7 @@ llama_model_zaya1::graph::graph(const llama_model & model, const llm_graph_param
         res->t_logits = cur;
         if (zaya_sf) {
             zaya_sf->draft_logits_tensor = nullptr;
+            zaya_sf->mask_hidden_tensor = nullptr;
         }
     }
 }

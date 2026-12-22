@@ -1,5 +1,9 @@
 #include "llama-context.h"
 
+#if defined(__AVX2__) && defined(__F16C__)
+#include <immintrin.h>
+#endif
+
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -2811,8 +2815,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
-        // ZAYA1.5 single_forward: copy diffusion draft logits + optional expert telemetry
-        if (zaya_sf.n_mask > 0 && zaya_sf.draft_logits_tensor != nullptr) {
+        // ZAYA1.5 single_forward: copy mask final hidden states (verify-first slicing) + optional draft logits
+        if (zaya_sf.n_mask > 0 && zaya_sf.mask_hidden_tensor != nullptr) {
+            ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), zaya_sf.mask_hidden_tensor);
+            if (backend_h && !zaya_sf_mask_hidden_host.empty()) {
+                const int64_t n_embd = model.hparams.n_embd;
+                const size_t n_bytes = (size_t) zaya_sf.n_mask * (size_t) n_embd * sizeof(float);
+                GGML_ASSERT(ggml_nbytes(zaya_sf.mask_hidden_tensor) == n_bytes);
+                ggml_backend_tensor_get_async(backend_h, zaya_sf.mask_hidden_tensor, zaya_sf_mask_hidden_host.data(), 0, n_bytes);
+            }
+        } else if (zaya_sf.n_mask > 0 && zaya_sf.draft_logits_tensor != nullptr) {
             ggml_backend_t backend_draft = ggml_backend_sched_get_tensor_backend(sched.get(), zaya_sf.draft_logits_tensor);
             if (backend_draft && !zaya_sf_draft_logits_host.empty()) {
                 const size_t n_bytes = (size_t) zaya_sf.n_mask * (size_t) n_vocab * sizeof(float);
@@ -5788,6 +5800,72 @@ float * llama_context::zaya_sf_get_draft_logits() {
     return zaya_sf_draft_logits_host.data();
 }
 
+float * llama_context::zaya_sf_compute_draft_logits(const int32_t * mask_rows, int32_t n_rows) {
+    if (zaya_sf.n_mask <= 0 || !mask_rows || n_rows <= 0 || !model.diffusion_output || zaya_sf_mask_hidden_host.empty()) {
+        return nullptr;
+    }
+    if (n_rows > zaya_sf.n_mask) {
+        n_rows = zaya_sf.n_mask;
+    }
+    const int64_t n_embd  = model.hparams.n_embd;
+    const int64_t n_vocab = model.vocab.n_tokens();
+
+    if (!zaya_sf_draft_gf || zaya_sf_draft_n_rows != n_rows) {
+        zaya_sf_draft_ctx.reset();
+        zaya_sf_draft_allocr.reset();
+        zaya_sf_draft_gf = nullptr;
+        zaya_sf_draft_h_in = nullptr;
+        zaya_sf_draft_out = nullptr;
+        zaya_sf_draft_backend = nullptr;
+        zaya_sf_draft_n_rows = 0;
+
+        ggml_backend_dev_t dev_out = model.dev_output();
+        zaya_sf_draft_backend = backend_from_dev(dev_out);
+        if (!zaya_sf_draft_backend) {
+            zaya_sf_draft_backend = backend_cpu;
+        }
+        ggml_init_params dctx_p = {
+            /*.mem_size   =*/ (size_t) 16 * ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        zaya_sf_draft_ctx.reset(ggml_init(dctx_p));
+        zaya_sf_draft_h_in = ggml_new_tensor_2d(zaya_sf_draft_ctx.get(), GGML_TYPE_F32, n_embd, n_rows);
+        ggml_set_input(zaya_sf_draft_h_in);
+        zaya_sf_draft_out = ggml_mul_mat(zaya_sf_draft_ctx.get(), model.diffusion_output, zaya_sf_draft_h_in);
+        ggml_set_output(zaya_sf_draft_out);
+        zaya_sf_draft_gf = ggml_new_graph_custom(zaya_sf_draft_ctx.get(), 8, false);
+        ggml_build_forward_expand(zaya_sf_draft_gf, zaya_sf_draft_out);
+
+        ggml_backend_buffer_type_t dbuft = ggml_backend_get_default_buffer_type(zaya_sf_draft_backend);
+        zaya_sf_draft_allocr.reset(ggml_gallocr_new(dbuft));
+        if (!ggml_gallocr_alloc_graph(zaya_sf_draft_allocr.get(), zaya_sf_draft_gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate ZAYA verify-first draft_out graph\n", __func__);
+            return nullptr;
+        }
+        zaya_sf_draft_n_rows = n_rows;
+    }
+
+    // Gather only the V-1 needed mask hidden rows into host staging buffer
+    static std::vector<float> h_slice;
+    h_slice.resize((size_t) n_rows * (size_t) n_embd);
+    for (int32_t d = 0; d < n_rows; ++d) {
+        const int32_t mr = std::clamp(mask_rows[d], 0, zaya_sf.n_mask - 1);
+        std::memcpy(h_slice.data() + (size_t) d * (size_t) n_embd,
+                    zaya_sf_mask_hidden_host.data() + (size_t) mr * (size_t) n_embd,
+                    (size_t) n_embd * sizeof(float));
+    }
+
+    ggml_backend_tensor_set(zaya_sf_draft_h_in, h_slice.data(), 0, (size_t) n_rows * (size_t) n_embd * sizeof(float));
+    ggml_status st = ggml_backend_graph_compute(zaya_sf_draft_backend, zaya_sf_draft_gf);
+    if (st != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: draft_out graph compute failed (%d)\n", __func__, (int) st);
+        return nullptr;
+    }
+    ggml_backend_tensor_get(zaya_sf_draft_out, zaya_sf_draft_logits_host.data(), 0, (size_t) n_rows * (size_t) n_vocab * sizeof(float));
+    return zaya_sf_draft_logits_host.data();
+}
+
 bool llama_context::zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool enable_telemetry) {
     if (model.arch != LLM_ARCH_ZAYA1) {
         return false;
@@ -5803,6 +5881,7 @@ bool llama_context::zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool ena
     zaya_sf.n_mask   = n_mask;
     zaya_sf.telemetry_enabled = enable_telemetry;
     zaya_sf.draft_logits_tensor = nullptr;
+    zaya_sf.mask_hidden_tensor  = nullptr;
     zaya_sf.exp_ids.assign(n_layer, nullptr);
 
     gf_res_prev_active = nullptr;
@@ -5842,8 +5921,38 @@ bool llama_context::zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool ena
     ggml_backend_buffer_clear(zaya_sf_snap_buf.get(), 0);
 
     zaya_sf_draft_logits_host.assign((size_t) n_mask * (size_t) n_vocab, 0.0f);
+    zaya_sf_mask_hidden_host.assign((size_t) n_mask * (size_t) model.hparams.n_embd, 0.0f);
 
-    // Build reusable 2-node Markov head bias graph: bias = markov_w2 @ markov_w1[prev_token]
+    // Reset reusable verify-first diffusion_output graph (built lazily for exact n_rows)
+    zaya_sf_draft_ctx.reset();
+    zaya_sf_draft_allocr.reset();
+    zaya_sf_draft_gf = nullptr;
+    zaya_sf_draft_h_in = nullptr;
+    zaya_sf_draft_out = nullptr;
+    zaya_sf_draft_backend = nullptr;
+    zaya_sf_draft_n_rows = 0;
+
+    // ZAYA1.5 Markov head: keep on host CPU (AVX2/F16C Top-K path, zero Vulkan GTT upload)
+    const bool markov_on_cpu = model.dspark_markov_w1 && model.dspark_markov_w2 &&
+        (!model.dspark_markov_w1->buffer || ggml_backend_buffer_is_host(model.dspark_markov_w1->buffer)) &&
+        (!model.dspark_markov_w2->buffer || ggml_backend_buffer_is_host(model.dspark_markov_w2->buffer));
+    zaya_sf_markov_ctx.reset();
+    zaya_sf_markov_allocr.reset();
+    zaya_sf_markov_gf = nullptr;
+    zaya_sf_markov_prev = nullptr;
+    zaya_sf_markov_out = nullptr;
+    zaya_sf_markov_backend = nullptr;
+    if (markov_on_cpu) {
+        static bool logged_cpu_markov = false;
+        if (!logged_cpu_markov) {
+            logged_cpu_markov = true;
+            const double w_mib = (double)(ggml_nbytes(model.dspark_markov_w1) + ggml_nbytes(model.dspark_markov_w2)) / (1024.0 * 1024.0);
+            LLAMA_LOG_INFO("%s: ZAYA1.5 Markov heads on host CPU (%.1f MiB, 0 GPU bytes)\n", __func__, w_mib);
+        }
+        return true;
+    }
+
+    // Fallback GPU graph only if tensors were explicitly placed on a device buffer
     ggml_backend_dev_t dev_out = model.dev_output();
     zaya_sf_markov_backend = backend_from_dev(dev_out);
     if (!zaya_sf_markov_backend) {
@@ -5930,14 +6039,99 @@ bool llama_context::zaya_sf_commit(int32_t n_accept, llama_pos pos_start) {
     return true;
 }
 
+static inline float zaya_dot_f16_row(const ggml_fp16_t * a, const ggml_fp16_t * b, int64_t n) {
+#if defined(__AVX2__) && defined(__F16C__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 15 < n; i += 16) {
+        __m256 va0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(a + i)));
+        __m256 vb0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(b + i)));
+        __m256 va1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(a + i + 8)));
+        __m256 vb1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(b + i + 8)));
+        acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+        acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    float sum = _mm_cvtss_f32(s);
+    for (; i < n; ++i) {
+        sum += ggml_fp16_to_fp32(a[i]) * ggml_fp16_to_fp32(b[i]);
+    }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int64_t i = 0; i < n; ++i) {
+        sum += ggml_fp16_to_fp32(a[i]) * ggml_fp16_to_fp32(b[i]);
+    }
+    return sum;
+#endif
+}
+
+bool llama_context::zaya_sf_markov_bias_subset(llama_token prev_token, const int32_t * cand_ids, int32_t n_cand, float * out_bias) {
+    if (!cand_ids || n_cand <= 0 || !out_bias) {
+        return false;
+    }
+    const ggml_tensor * w1 = model.dspark_markov_w1;
+    const ggml_tensor * w2 = model.dspark_markov_w2;
+    if (!w1 || !w2 || w1->type != GGML_TYPE_F16 || w2->type != GGML_TYPE_F16) {
+        return false;
+    }
+    const int64_t n_vocab = model.vocab.n_tokens();
+    if (prev_token < 0 || prev_token >= n_vocab) {
+        std::memset(out_bias, 0, (size_t) n_cand * sizeof(float));
+        return true;
+    }
+    if (!w1->data || !w2->data ||
+        (w1->buffer && !ggml_backend_buffer_is_host(w1->buffer)) ||
+        (w2->buffer && !ggml_backend_buffer_is_host(w2->buffer))) {
+        return false;
+    }
+    const int64_t rank = w1->ne[0];
+    const auto * row_w1 = (const ggml_fp16_t *)((const char *) w1->data + (size_t) prev_token * w1->nb[1]);
+    const char * base_w2 = (const char *) w2->data;
+    const size_t nb1_w2 = w2->nb[1];
+    for (int32_t j = 0; j < n_cand; ++j) {
+        const int32_t id = cand_ids[j];
+        if (id >= 0 && id < n_vocab) {
+            const auto * row_w2 = (const ggml_fp16_t *)(base_w2 + (size_t) id * nb1_w2);
+            out_bias[j] = zaya_dot_f16_row(row_w1, row_w2, rank);
+        } else {
+            out_bias[j] = 0.0f;
+        }
+    }
+    return true;
+}
+
 bool llama_context::zaya_sf_markov_bias(llama_token prev_token, float * out_bias) {
-    if (!zaya_sf_markov_gf || !zaya_sf_markov_backend || !out_bias) {
+    if (!out_bias) {
         return false;
     }
     const int64_t n_vocab = model.vocab.n_tokens();
     if (prev_token < 0 || prev_token >= n_vocab) {
         std::memset(out_bias, 0, (size_t) n_vocab * sizeof(float));
         return true;
+    }
+    const ggml_tensor * w1 = model.dspark_markov_w1;
+    const ggml_tensor * w2 = model.dspark_markov_w2;
+    if (w1 && w2 && w1->type == GGML_TYPE_F16 && w2->type == GGML_TYPE_F16 &&
+        w1->data && w2->data &&
+        (!w1->buffer || ggml_backend_buffer_is_host(w1->buffer)) &&
+        (!w2->buffer || ggml_backend_buffer_is_host(w2->buffer))) {
+        const int64_t rank = w1->ne[0];
+        const auto * row_w1 = (const ggml_fp16_t *)((const char *) w1->data + (size_t) prev_token * w1->nb[1]);
+        const char * base_w2 = (const char *) w2->data;
+        const size_t nb1_w2 = w2->nb[1];
+        for (int64_t id = 0; id < n_vocab; ++id) {
+            const auto * row_w2 = (const ggml_fp16_t *)(base_w2 + (size_t) id * nb1_w2);
+            out_bias[id] = zaya_dot_f16_row(row_w1, row_w2, rank);
+        }
+        return true;
+    }
+    if (!zaya_sf_markov_gf || !zaya_sf_markov_backend) {
+        return false;
     }
     int32_t tok = (int32_t) prev_token;
     ggml_backend_tensor_set(zaya_sf_markov_prev, &tok, 0, sizeof(int32_t));
@@ -5958,8 +6152,14 @@ bool llama_zaya_sf_commit(struct llama_context * ctx, int32_t n_accept, llama_po
 float * llama_zaya_sf_get_draft_logits(struct llama_context * ctx) {
     return ctx ? ctx->zaya_sf_get_draft_logits() : nullptr;
 }
+float * llama_zaya_sf_compute_draft_logits(struct llama_context * ctx, const int32_t * mask_rows, int32_t n_rows) {
+    return ctx ? ctx->zaya_sf_compute_draft_logits(mask_rows, n_rows) : nullptr;
+}
 bool llama_zaya_sf_markov_bias(struct llama_context * ctx, llama_token prev_token, float * out_bias) {
     return ctx && ctx->zaya_sf_markov_bias(prev_token, out_bias);
+}
+bool llama_zaya_sf_markov_bias_subset(struct llama_context * ctx, llama_token prev_token, const int32_t * cand_ids, int32_t n_cand, float * out_bias) {
+    return ctx && ctx->zaya_sf_markov_bias_subset(prev_token, cand_ids, n_cand, out_bias);
 }
 void llama_zaya_sf_set_telemetry(struct llama_context * ctx, bool enable) {
     if (ctx) ctx->zaya_sf_set_telemetry(enable);

@@ -7069,21 +7069,81 @@ void server_routes::init_routes() {
 
         auto draft_from_canvas = [&](llama_token anchor_tok, int32_t n_accept_prev, std::vector<llama_token> & next_drafts, int32_t n_want, int64_t & markov_us) {
             next_drafts.clear();
-            const float * dlogits = llama_zaya_sf_get_draft_logits(ctx);
-            if (!dlogits || n_want <= 0) return;
+            if (n_want <= 0) return;
+            static std::vector<int32_t> mask_rows;
+            mask_rows.resize((size_t) n_want);
+            for (int32_t d = 0; d < n_want; ++d) {
+                mask_rows[d] = std::clamp(n_accept_prev + mask_offset + d, 0, n_mask - 1);
+            }
+            const float * dlogits = llama_zaya_sf_compute_draft_logits(ctx, mask_rows.data(), n_want);
+            if (!dlogits) return;
             const float inv_t = draft_temp > 0.0f ? (1.0f / draft_temp) : 1.0f;
+            const int32_t top_k = std::min<int32_t>(512, n_vocab);
+            static std::vector<std::pair<float, int32_t>> heap;
+            static std::vector<int32_t> cand_ids;
+            static std::vector<float> cand_bias;
+            static std::vector<float> cand_probs;
+            heap.reserve((size_t) top_k);
+            cand_ids.resize((size_t) top_k);
+            cand_bias.resize((size_t) top_k);
+            cand_probs.resize((size_t) top_k);
+            auto min_cmp = [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
+                return a.first > b.first;
+            };
             llama_token prev = anchor_tok;
             int64_t tm0 = ggml_time_us();
             for (int32_t d = 0; d < n_want; ++d) {
-                int32_t row = std::clamp(n_accept_prev + mask_offset + d, 0, n_mask - 1);
-                const float * base = dlogits + (size_t) row * (size_t) n_vocab;
-                if (use_markov && llama_zaya_sf_markov_bias(ctx, prev, markov_bias.data())) {
-                    float best = -1e30f; llama_token bid = 0;
-                    for (int32_t i = 0; i < n_vocab; ++i) {
-                        float v = (base[i] + markov_bias[i]) * inv_t;
-                        if (v > best) { best = v; bid = i; }
+                const float * base = dlogits + (size_t) d * (size_t) n_vocab;
+                if (use_markov) {
+                    // Extract Top-512 candidates by base draft logit using a min-heap (branch-light O(V))
+                    heap.clear();
+                    for (int32_t i = 0; i < top_k; ++i) {
+                        heap.emplace_back(base[i], i);
                     }
-                    prev = bid;
+                    std::make_heap(heap.begin(), heap.end(), min_cmp);
+                    float thresh = heap.front().first;
+                    for (int32_t i = top_k; i < n_vocab; ++i) {
+                        float v = base[i];
+                        if (v > thresh) {
+                            std::pop_heap(heap.begin(), heap.end(), min_cmp);
+                            heap.back() = {v, i};
+                            std::push_heap(heap.begin(), heap.end(), min_cmp);
+                            thresh = heap.front().first;
+                        }
+                    }
+                    for (int32_t j = 0; j < top_k; ++j) {
+                        cand_ids[j] = heap[j].second;
+                    }
+                    if (llama_zaya_sf_markov_bias_subset(ctx, prev, cand_ids.data(), top_k, cand_bias.data())) {
+                        // Compute scaled logits and normalized Top-512 probabilities (lossless for stochastic rejection sampling)
+                        float max_l = -1e30f;
+                        llama_token bid = cand_ids[0];
+                        for (int32_t j = 0; j < top_k; ++j) {
+                            float s = (heap[j].first + cand_bias[j]) * inv_t;
+                            cand_probs[j] = s;
+                            if (s > max_l) { max_l = s; bid = cand_ids[j]; }
+                        }
+                        double z = 0.0;
+                        for (int32_t j = 0; j < top_k; ++j) {
+                            float e = std::exp(cand_probs[j] - max_l);
+                            cand_probs[j] = e;
+                            z += e;
+                        }
+                        if (z > 0.0) {
+                            const float inv_z = (float)(1.0 / z);
+                            for (int32_t j = 0; j < top_k; ++j) cand_probs[j] *= inv_z;
+                        }
+                        prev = bid;
+                    } else if (llama_zaya_sf_markov_bias(ctx, prev, markov_bias.data())) {
+                        float best = -1e30f; llama_token bid = 0;
+                        for (int32_t i = 0; i < n_vocab; ++i) {
+                            float v = (base[i] + markov_bias[i]) * inv_t;
+                            if (v > best) { best = v; bid = i; }
+                        }
+                        prev = bid;
+                    } else {
+                        prev = heap[0].second;
+                    }
                 } else {
                     float best = -1e30f; llama_token bid = 0;
                     for (int32_t i = 0; i < n_vocab; ++i) {

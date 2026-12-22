@@ -303,7 +303,9 @@ public:
     bool    zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool enable_telemetry);
     bool    zaya_sf_commit(int32_t n_accept, llama_pos pos_start);
     float * zaya_sf_get_draft_logits();
+    float * zaya_sf_compute_draft_logits(const int32_t * mask_rows, int32_t n_rows);
     bool    zaya_sf_markov_bias(llama_token prev_token, float * out_bias);
+    bool    zaya_sf_markov_bias_subset(llama_token prev_token, const int32_t * cand_ids, int32_t n_cand, float * out_bias);
     void    zaya_sf_set_telemetry(bool enable);
     double  zaya_sf_get_last_avg_unique_experts() const;
     int32_t zaya_sf_get_last_skip_count() const;
@@ -565,6 +567,14 @@ private:
     ggml_context_ptr            zaya_sf_snap_ctx;
     ggml_backend_buffer_ptr     zaya_sf_snap_buf;
     std::vector<float>          zaya_sf_draft_logits_host;
+    std::vector<float>          zaya_sf_mask_hidden_host;
+    ggml_context_ptr            zaya_sf_draft_ctx;
+    ggml_backend_t              zaya_sf_draft_backend = nullptr;
+    ggml_gallocr_ptr            zaya_sf_draft_allocr;
+    ggml_cgraph *               zaya_sf_draft_gf   = nullptr;
+    ggml_tensor *               zaya_sf_draft_h_in = nullptr;
+    ggml_tensor *               zaya_sf_draft_out  = nullptr;
+    int32_t                     zaya_sf_draft_n_rows = 0;
     ggml_context_ptr            zaya_sf_markov_ctx;
     ggml_backend_t              zaya_sf_markov_backend = nullptr;
     ggml_gallocr_ptr            zaya_sf_markov_allocr;

@@ -1380,7 +1380,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 buft_list = buft_list_input;
                 break;
             case LLM_TENSOR_LAYER_OUTPUT:
-                buft_list = buft_list_output;
+                if (tn.arch == LLM_ARCH_ZAYA1 &&
+                    (tn.tensor == LLM_TENSOR_DSPARK_MARKOV_W1 || tn.tensor == LLM_TENSOR_DSPARK_MARKOV_W2)) {
+                    buft_list = buft_list_cpu;
+                } else {
+                    buft_list = buft_list_output;
+                }
                 break;
             case LLM_TENSOR_LAYER_REPEATING:
                 GGML_ASSERT(buft_list_layer != nullptr);
@@ -1421,7 +1426,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         if (!buft) {
-            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
+            if (tn.arch == LLM_ARCH_ZAYA1 &&
+                (tn.tensor == LLM_TENSOR_DSPARK_MARKOV_W1 || tn.tensor == LLM_TENSOR_DSPARK_MARKOV_W2)) {
+                buft = ggml_backend_cpu_buffer_type();
+            } else {
+                buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
+            }
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }
