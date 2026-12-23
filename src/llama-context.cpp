@@ -714,6 +714,19 @@ llama_context::~llama_context() {
         children.erase(std::remove(children.begin(), children.end(), this), children.end());
     }
 
+    // Restore default prefill slot before buffer size check so expected size matches
+    if (zaya_sf_active_slot != 3 && zaya_sf_pool[3].sched) {
+        auto & cur = zaya_sf_pool[zaya_sf_active_slot];
+        auto & def = zaya_sf_pool[3];
+        cur.is_active = (gf_res_prev_active == gf_res_prev[1].get());
+        std::swap(sched, cur.sched);
+        std::swap(gf_res_prev[1], cur.gf_res);
+        std::swap(sched, def.sched);
+        std::swap(gf_res_prev[1], def.gf_res);
+        gf_res_prev_active = def.is_active ? gf_res_prev[1].get() : nullptr;
+        zaya_sf_active_slot = 3;
+    }
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -736,6 +749,10 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+    for (auto & s : zaya_sf_pool) {
+        s.sched.reset();
+        s.gf_res.reset();
+    }
 }
 
 bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
@@ -5989,7 +6006,55 @@ bool llama_context::zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool ena
     const int32_t n_layer = (int32_t) model.hparams.n_layer();
     const int64_t n_vocab = model.vocab.n_tokens();
 
-    // 9A Fast-path: if configuration unchanged and snapshot buffer allocated, keep graphs & buffers hot!
+    // Map (n_verify, n_mask) to persistent pool slot:
+    //   0: I-Frame (n_verify > 1 && n_mask > 0)
+    //   1: P-Frame (n_verify > 1 && n_mask <= 0)
+    //   2: AR      (n_verify == 1 && n_mask <= 0)
+    //   3: Default / Prefill (n_verify <= 0 && n_mask <= 0)
+    const int32_t target_slot = (n_verify <= 0 && n_mask <= 0) ? 3
+                              : (n_verify > 1 && n_mask > 0)   ? 0
+                              : (n_verify > 1 && n_mask <= 0)  ? 1
+                              : (n_verify == 1 && n_mask <= 0) ? 2
+                              : 0;
+
+    if (target_slot != zaya_sf_active_slot) {
+        auto & cur = zaya_sf_pool[zaya_sf_active_slot];
+        cur.n_verify = zaya_sf.n_verify;
+        cur.n_mask   = zaya_sf.n_mask;
+        cur.telemetry = zaya_sf.telemetry_enabled;
+        cur.is_active = (gf_res_prev_active == gf_res_prev[1].get());
+        cur.draft_logits_tensor = zaya_sf.draft_logits_tensor;
+        cur.mask_hidden_tensor  = zaya_sf.mask_hidden_tensor;
+        cur.exp_ids.swap(zaya_sf.exp_ids);
+        std::swap(sched, cur.sched);
+        std::swap(gf_res_prev[1], cur.gf_res);
+
+        auto & dst = zaya_sf_pool[target_slot];
+        if (!dst.sched) {
+            ggml_backend_sched_t s_next = ggml_backend_sched_new(
+                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                    sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload);
+            ggml_backend_sched_set_copy_callback(s_next, sched_copy_experts, this);
+            ggml_backend_sched_set_realloc_callback(s_next, sched_graph_realloc, this);
+            dst.sched.reset(s_next);
+        }
+        if (!dst.gf_res) {
+            dst.gf_res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+        std::swap(sched, dst.sched);
+        std::swap(gf_res_prev[1], dst.gf_res);
+        zaya_sf.draft_logits_tensor = dst.draft_logits_tensor;
+        zaya_sf.mask_hidden_tensor  = dst.mask_hidden_tensor;
+        zaya_sf.exp_ids.swap(dst.exp_ids);
+        gf_res_prev_active = dst.is_active ? gf_res_prev[1].get() : nullptr;
+
+        zaya_sf.n_verify = dst.n_verify;
+        zaya_sf.n_mask   = dst.n_mask;
+        zaya_sf.telemetry_enabled = dst.telemetry;
+        zaya_sf_active_slot = target_slot;
+    }
+
+    // 10A Fast-path: slot already matches (n_verify, n_mask, telemetry) — keep graphs, sched, draft_ctx & buffers hot!
     if (zaya_sf.n_verify == n_verify &&
         zaya_sf.n_mask == n_mask &&
         zaya_sf.telemetry_enabled == enable_telemetry &&
@@ -6005,15 +6070,15 @@ bool llama_context::zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool ena
     zaya_sf.exp_ids.assign(n_layer, nullptr);
 
     gf_res_prev_active = nullptr;
-    for (auto & r : gf_res_prev) {
-        if (r) r->reset();
+    if (gf_res_prev[1]) {
+        gf_res_prev[1]->reset();
     }
 
     if ((n_mask <= 0 && n_verify <= 1) || n_verify <= 0) {
         return true;
     }
 
-    // Reuse existing CCA snapshot buffer if already large enough (zero realloc during M=0 SuffixDecoding switches)
+    // Reuse existing CCA snapshot buffer if already large enough (zero realloc across I/P/Suffix switches)
     const bool need_snap_alloc = zaya_sf.r_snap.size() != (size_t) n_layer ||
                                  !zaya_sf_snap_buf ||
                                  !zaya_sf.r_snap[0] ||
@@ -6043,23 +6108,18 @@ bool llama_context::zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool ena
             LLAMA_LOG_ERROR("%s: failed to allocate ZAYA snapshot buffer\n", __func__);
             return false;
         }
+        ggml_backend_buffer_clear(zaya_sf_snap_buf.get(), 0);
     }
     if (n_mask <= 0) {
         return true;
     }
-    ggml_backend_buffer_clear(zaya_sf_snap_buf.get(), 0);
 
-    zaya_sf_draft_logits_host.assign((size_t) n_mask * (size_t) n_vocab, 0.0f);
-    zaya_sf_mask_hidden_host.assign((size_t) n_mask * (size_t) model.hparams.n_embd, 0.0f);
-
-    // Reset reusable verify-first diffusion_output graph (built lazily for exact n_rows)
-    zaya_sf_draft_ctx.reset();
-    zaya_sf_draft_allocr.reset();
-    zaya_sf_draft_gf = nullptr;
-    zaya_sf_draft_h_in = nullptr;
-    zaya_sf_draft_out = nullptr;
-    zaya_sf_draft_backend = nullptr;
-    zaya_sf_draft_n_rows = 0;
+    if (zaya_sf_draft_logits_host.size() < (size_t) n_mask * (size_t) n_vocab) {
+        zaya_sf_draft_logits_host.assign((size_t) n_mask * (size_t) n_vocab, 0.0f);
+    }
+    if (zaya_sf_mask_hidden_host.size() < (size_t) n_mask * (size_t) model.hparams.n_embd) {
+        zaya_sf_mask_hidden_host.assign((size_t) n_mask * (size_t) model.hparams.n_embd, 0.0f);
+    }
 
     // ZAYA1.5 Markov head: keep on host CPU (AVX2/F16C Top-K path, zero Vulkan GTT upload)
     const bool markov_on_cpu = model.dspark_markov_w1 && model.dspark_markov_w2 &&

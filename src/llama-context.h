@@ -593,4 +593,18 @@ private:
     ggml_tensor *               zaya_sf_markov_out  = nullptr;
     double                      zaya_sf_last_avg_unique_experts = 0.0;
     int32_t                     zaya_sf_last_skip_count = 0;
+    // Persistent multi-shape graph/scheduler pool (0: I-Frame, 1: P-Frame, 2: AR, 3: default/prefill)
+    struct zaya_sf_pool_slot {
+        int32_t                     n_verify = -1;
+        int32_t                     n_mask   = -1;
+        bool                        telemetry = false;
+        bool                        is_active = false;
+        ggml_backend_sched_ptr      sched;
+        llm_graph_result_ptr        gf_res;
+        ggml_tensor *               draft_logits_tensor = nullptr;
+        ggml_tensor *               mask_hidden_tensor  = nullptr;
+        std::vector<ggml_tensor *>  exp_ids;
+    };
+    std::array<zaya_sf_pool_slot, 4> zaya_sf_pool;
+    int32_t                     zaya_sf_active_slot = 3;
 };
