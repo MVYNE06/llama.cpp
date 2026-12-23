@@ -6954,8 +6954,9 @@ void server_routes::init_routes() {
         const int32_t mask_offset   = body.value("mask_offset", 0);
         const int32_t des_mode      = body.value("des_mode", 0);
         const bool    suffix_decode = body.value("suffix_decode", false);
-        const int32_t suffix_min_l  = body.value("suffix_min_len", 3);
+        const int32_t suffix_min_l  = body.value("suffix_min_len", 4);
         const int32_t suffix_max_k  = body.value("suffix_max_k", 5);
+        const bool    adaptive_canvas = body.value("adaptive_canvas", false);
         llama_zaya_sf_set_des_mode(ctx, des_mode);
         // Optional Dynamic FR-Spec shortlist (union static IDs with unique prompt IDs, capped at 32768)
         std::vector<int32_t> frspec_union;
@@ -7215,8 +7216,11 @@ void server_routes::init_routes() {
             llama_pos pos = n_prompt - 1;
             llama_token anchor = ptoks[n_prompt - 1];
             std::vector<llama_token> drafts(n_verify - 1, anchor);
-            llama_batch b = llama_batch_init(std::max(n_verify + n_mask, suffix_max_k + 1), 0, 1);
+            llama_batch b = llama_batch_init(std::max(std::max(n_verify + n_mask, suffix_max_k + 1), 14), 0, 1);
             int32_t n_steps = 0, total_acc_drafts = 0, suffix_steps = 0;
+            int32_t cur_bucket_v = n_verify, cur_bucket_m = n_mask;
+            int32_t low_streak = 0, high_streak = 0;
+            double roll_macc = 1.5;
             double sum_exp = 0.0; int32_t sum_skips = 0, total_tokens_run = 0;
             int64_t markov_us = 0, draft_us = 0;
             int64_t prep_us = 0, main_dec_us = 0, verify_cpu_us = 0, commit_us = 0;
@@ -7232,8 +7236,9 @@ void server_routes::init_routes() {
             };
             std::unordered_map<uint64_t, int32_t> suf_map;
             const int32_t suf_max_len = 6;
-            const int32_t suf_min = std::max<int32_t>(2, suffix_min_l);
+            const int32_t suf_min = std::max<int32_t>(4, suffix_min_l);
             const int32_t suf_k_cap = std::max<int32_t>(1, suffix_max_k);
+            const int32_t suf_min_chain = 4;
             auto index_suf = [&](int32_t from_idx, int32_t to_excl) {
                 if (!suffix_decode) return;
                 for (int32_t e = std::max(suf_min, from_idx); e < to_excl; ++e) {
@@ -7263,7 +7268,7 @@ void server_routes::init_routes() {
                     }
                     if (!ok) continue;
                     const int32_t avail = std::min<int32_t>(suf_k_cap, cur_end - match_end);
-                    if (avail <= 0) continue;
+                    if (avail < suf_min_chain) continue;
                     prop.clear();
                     for (int32_t j = 0; j < avail; ++j) {
                         prop.push_back(hist_toks[(size_t)(match_end + j)]);
@@ -7281,12 +7286,14 @@ void server_routes::init_routes() {
             while ((int32_t) out_toks.size() < n_gen) {
                 int64_t tp0 = ggml_time_us();
                 const bool cur_is_suffix = next_is_suffix && !is_double;
-                const int32_t cur_v = cur_is_suffix ? ((int32_t) drafts.size() + 1) : n_verify;
+                const int32_t step_v = (!cur_is_suffix && adaptive_canvas && !is_double) ? cur_bucket_v : n_verify;
+                const int32_t step_m = (!cur_is_suffix && adaptive_canvas && !is_double) ? cur_bucket_m : n_mask;
+                const int32_t cur_v = cur_is_suffix ? ((int32_t) drafts.size() + 1) : step_v;
                 if (cur_is_suffix) {
                     llama_zaya_sf_configure(ctx, cur_v, 0, telemetry);
                     suffix_steps++;
                 } else if (!is_double) {
-                    llama_zaya_sf_configure(ctx, n_verify, n_mask, telemetry);
+                    llama_zaya_sf_configure(ctx, step_v, step_m, telemetry);
                 } else {
                     llama_zaya_sf_configure(ctx, n_verify, 0, telemetry);
                 }
@@ -7299,8 +7306,8 @@ void server_routes::init_routes() {
                 if (!is_double && !cur_is_suffix) {
                     // Single-forward shared mask canvas: batch positions pos+V .. pos+V+M-1 (monotonic for batch_allocr);
                     // llm_graph_input_pos shifts RoPE positions of mask rows back to pos+1 .. pos+M
-                    for (int32_t m = 0; m < n_mask; ++m) {
-                        push_tok(b, mask_tok, pos + n_verify + m, false);
+                    for (int32_t m = 0; m < step_m; ++m) {
+                        push_tok(b, mask_tok, pos + step_v + m, false);
                     }
                 }
                 int64_t td_dec0 = ggml_time_us();
@@ -7357,11 +7364,26 @@ void server_routes::init_routes() {
 
                 if ((int32_t) out_toks.size() < n_gen) {
                     if (!is_double) {
+                        if (adaptive_canvas && !cur_is_suffix) {
+                            const double acc_d = (double) (n_accept - 1);
+                            roll_macc = 0.5 * roll_macc + 0.5 * acc_d;
+                            if (roll_macc < 0.8) { low_streak++; high_streak = 0; }
+                            else if (cur_v >= 2 && n_accept >= cur_v) { high_streak++; low_streak = 0; }
+                            else { low_streak = 0; high_streak = 0; }
+                            if (low_streak >= 2) { cur_bucket_v = 1; cur_bucket_m = n_mask; }
+                            else if (high_streak >= 2) { cur_bucket_v = 6; cur_bucket_m = std::max(n_mask, 8); }
+                            else { cur_bucket_v = n_verify; cur_bucket_m = n_mask; }
+                        }
+                        const int32_t next_v = adaptive_canvas ? cur_bucket_v : n_verify;
                         next_is_suffix = false;
                         if (suffix_decode && try_suffix_propose(drafts)) {
                             next_is_suffix = true;
                         } else if (!cur_is_suffix) {
-                            draft_from_canvas(anchor, n_accept, drafts, n_verify - 1, markov_us, draft_us);
+                            if (next_v > 1) {
+                                draft_from_canvas(anchor, n_accept, drafts, next_v - 1, markov_us, draft_us);
+                            } else {
+                                drafts.clear();
+                            }
                         } else {
                             // Previous step was M=0 suffix (no mask canvas computed).
                             // Run SF(1, n_mask) at pos, emit its exact verify[0] token, commit pos, and draft for pos+1!
@@ -7395,7 +7417,7 @@ void server_routes::init_routes() {
                             if (suffix_decode && try_suffix_propose(drafts)) {
                                 next_is_suffix = true;
                             } else {
-                                draft_from_canvas(anchor, 1, drafts, n_verify - 1, markov_us, draft_us);
+                                draft_from_canvas(anchor, 1, drafts, (adaptive_canvas ? cur_bucket_v : n_verify) - 1, markov_us, draft_us);
                             }
                         }
                     } else {
@@ -7444,6 +7466,7 @@ void server_routes::init_routes() {
         out["des_mode"] = des_mode;
         out["frspec_size"] = llama_zaya_sf_get_frspec_size(ctx);
         out["suffix_decode"] = suffix_decode;
+        out["adaptive_canvas"] = adaptive_canvas;
 
         if (mode == "ar") {
             llama_tokens toks; std::vector<float> margins;
