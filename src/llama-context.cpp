@@ -5909,13 +5909,14 @@ const int32_t * llama_context::zaya_sf_get_frspec_ids() const {
 }
 
 float * llama_context::zaya_sf_compute_draft_logits(const int32_t * mask_rows, int32_t n_rows) {
-    if (zaya_sf.n_mask <= 0 || !mask_rows || n_rows <= 0 || !model.diffusion_output || zaya_sf_mask_hidden_host.empty()) {
+    const int64_t n_embd   = model.hparams.n_embd;
+    const int32_t cached_m = n_embd > 0 ? (int32_t)(zaya_sf_mask_hidden_host.size() / (size_t) n_embd) : 0;
+    if (cached_m <= 0 || !mask_rows || n_rows <= 0 || !model.diffusion_output) {
         return nullptr;
     }
-    if (n_rows > zaya_sf.n_mask) {
-        n_rows = zaya_sf.n_mask;
+    if (n_rows > cached_m) {
+        n_rows = cached_m;
     }
-    const int64_t n_embd   = model.hparams.n_embd;
     const ggml_tensor * dw = zaya_sf_frspec_w ? zaya_sf_frspec_w : model.diffusion_output;
     const int32_t n_out    = (int32_t) dw->ne[1];
 
@@ -5961,7 +5962,7 @@ float * llama_context::zaya_sf_compute_draft_logits(const int32_t * mask_rows, i
     static std::vector<float> h_slice;
     h_slice.resize((size_t) n_rows * (size_t) n_embd);
     for (int32_t d = 0; d < n_rows; ++d) {
-        const int32_t mr = std::clamp(mask_rows[d], 0, zaya_sf.n_mask - 1);
+        const int32_t mr = std::clamp(mask_rows[d], 0, cached_m - 1);
         std::memcpy(h_slice.data() + (size_t) d * (size_t) n_embd,
                     zaya_sf_mask_hidden_host.data() + (size_t) mr * (size_t) n_embd,
                     (size_t) n_embd * sizeof(float));

@@ -6957,6 +6957,7 @@ void server_routes::init_routes() {
         const int32_t suffix_min_l  = body.value("suffix_min_len", 4);
         const int32_t suffix_max_k  = body.value("suffix_max_k", 5);
         const bool    adaptive_canvas = body.value("adaptive_canvas", false);
+        const bool    pframe_reuse    = body.value("pframe_reuse", false);
         llama_zaya_sf_set_des_mode(ctx, des_mode);
         // Optional Dynamic FR-Spec shortlist (union static IDs with unique prompt IDs, capped at 32768)
         std::vector<int32_t> frspec_union;
@@ -7204,6 +7205,9 @@ void server_routes::init_routes() {
         double last_t_commit_ms = 0.0;
         double last_t_draft_ms = 0.0;
         double last_t_markov_ms = 0.0;
+        int32_t last_pframe_steps = 0, last_iframe_steps = 0;
+        double last_i_step_ms = 0.0, last_p_step_ms = 0.0;
+        double last_i_macc = 0.0, last_p_macc = 0.0;
         auto run_sf_greedy = [&](int32_t n_gen, bool is_double, llama_tokens & out_toks,
                                  double & pp_tps, double & eff_tps, double & mean_acc,
                                  double & step_ms_avg, double & avg_exp, double & skip_pct,
@@ -7278,6 +7282,11 @@ void server_routes::init_routes() {
                 return false;
             };
             bool next_is_suffix = false;
+            bool next_is_pframe = false;
+            int32_t iframe_cursor = 0;
+            int32_t pframe_cnt = 0, iframe_cnt = 0;
+            int32_t pframe_acc = 0, iframe_acc = 0;
+            int64_t pframe_us = 0, iframe_us = 0;
             if (suffix_decode && try_suffix_propose(drafts)) {
                 next_is_suffix = true;
             }
@@ -7286,8 +7295,9 @@ void server_routes::init_routes() {
             while ((int32_t) out_toks.size() < n_gen) {
                 int64_t tp0 = ggml_time_us();
                 const bool cur_is_suffix = next_is_suffix && !is_double;
-                const int32_t step_v = (!cur_is_suffix && adaptive_canvas && !is_double) ? cur_bucket_v : n_verify;
-                const int32_t step_m = (!cur_is_suffix && adaptive_canvas && !is_double) ? cur_bucket_m : n_mask;
+                const bool cur_is_pframe = !cur_is_suffix && next_is_pframe && !is_double && pframe_reuse;
+                const int32_t step_v = (!cur_is_suffix && !cur_is_pframe && adaptive_canvas && !is_double) ? cur_bucket_v : n_verify;
+                const int32_t step_m = cur_is_pframe ? 0 : ((!cur_is_suffix && adaptive_canvas && !is_double) ? cur_bucket_m : n_mask);
                 const int32_t cur_v = cur_is_suffix ? ((int32_t) drafts.size() + 1) : step_v;
                 if (cur_is_suffix) {
                     llama_zaya_sf_configure(ctx, cur_v, 0, telemetry);
@@ -7303,7 +7313,7 @@ void server_routes::init_routes() {
                 for (int32_t j = 0; j < cur_v - 1; ++j) {
                     push_tok(b, drafts[j], pos + 1 + j, true);
                 }
-                if (!is_double && !cur_is_suffix) {
+                if (!is_double && !cur_is_suffix && step_m > 0) {
                     // Single-forward shared mask canvas: batch positions pos+V .. pos+V+M-1 (monotonic for batch_allocr);
                     // llm_graph_input_pos shifts RoPE positions of mask rows back to pos+1 .. pos+M
                     for (int32_t m = 0; m < step_m; ++m) {
@@ -7358,6 +7368,16 @@ void server_routes::init_routes() {
                     llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + n_accept, -1);
                 }
                 commit_us += (ggml_time_us() - tc0);
+                if (!cur_is_suffix) {
+                    const int64_t step_dur = ggml_time_us() - tp0;
+                    if (cur_is_pframe) {
+                        pframe_cnt++; pframe_acc += (n_accept - 1); pframe_us += step_dur;
+                        iframe_cursor += n_accept;
+                    } else if (step_m > 0) {
+                        iframe_cnt++; iframe_acc += (n_accept - 1); iframe_us += step_dur;
+                        iframe_cursor = n_accept;
+                    }
+                }
                 pos += n_accept;
                 n_steps++;
                 anchor = next_tok;
@@ -7376,11 +7396,20 @@ void server_routes::init_routes() {
                         }
                         const int32_t next_v = adaptive_canvas ? cur_bucket_v : n_verify;
                         next_is_suffix = false;
+                        next_is_pframe = false;
                         if (suffix_decode && try_suffix_propose(drafts)) {
                             next_is_suffix = true;
                         } else if (!cur_is_suffix) {
                             if (next_v > 1) {
-                                draft_from_canvas(anchor, n_accept, drafts, next_v - 1, markov_us, draft_us);
+                                const int32_t need = next_v - 1;
+                                const int32_t base_row = cur_is_pframe ? iframe_cursor : n_accept;
+                                if (pframe_reuse && iframe_cursor > 0 && (base_row + need <= n_mask)) {
+                                    draft_from_canvas(anchor, base_row, drafts, need, markov_us, draft_us);
+                                    next_is_pframe = true;
+                                } else {
+                                    draft_from_canvas(anchor, n_accept, drafts, need, markov_us, draft_us);
+                                    next_is_pframe = false;
+                                }
                             } else {
                                 drafts.clear();
                             }
@@ -7445,6 +7474,12 @@ void server_routes::init_routes() {
             last_t_commit_ms = n_steps > 0 ? (commit_us / 1000.0) / n_steps : 0.0;
             last_t_draft_ms = last_draft_ms_avg;
             last_t_markov_ms = n_steps > 0 ? (markov_us / 1000.0) / n_steps : 0.0;
+            last_iframe_steps = iframe_cnt;
+            last_pframe_steps = pframe_cnt;
+            last_i_step_ms = iframe_cnt > 0 ? (iframe_us / 1000.0) / iframe_cnt : 0.0;
+            last_p_step_ms = pframe_cnt > 0 ? (pframe_us / 1000.0) / pframe_cnt : 0.0;
+            last_i_macc = iframe_cnt > 0 ? (double) iframe_acc / iframe_cnt : 0.0;
+            last_p_macc = pframe_cnt > 0 ? (double) pframe_acc / pframe_cnt : 0.0;
             step_ms_avg = n_steps > 0 ? dt_ms / n_steps : 0.0;
             eff_tps = dt_ms > 0.0 ? (double) out_toks.size() * 1000.0 / dt_ms : 0.0;
             mean_acc = n_steps > 0 ? (double) total_acc_drafts / n_steps : 0.0;
@@ -7594,6 +7629,14 @@ void server_routes::init_routes() {
             out["t_markov_ms"] = last_t_markov_ms;
             out["suffix_steps"] = last_suffix_steps;
             out["suffix_step_pct"] = nst > 0 ? (100.0 * last_suffix_steps / nst) : 0.0;
+            out["pframe_reuse"] = pframe_reuse;
+            out["iframe_steps"] = last_iframe_steps;
+            out["pframe_steps"] = last_pframe_steps;
+            out["pframe_pct"] = nst > 0 ? (100.0 * last_pframe_steps / nst) : 0.0;
+            out["i_step_ms"] = last_i_step_ms;
+            out["p_step_ms"] = last_p_step_ms;
+            out["i_macc"] = last_i_macc;
+            out["p_macc"] = last_p_macc;
             out["avg_unique_experts_per_layer"] = avg_exp;
             out["skip_expert_pct"] = skip_pct;
             out["n_steps"] = nst;
