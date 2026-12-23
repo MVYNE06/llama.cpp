@@ -7197,6 +7197,12 @@ void server_routes::init_routes() {
 
         int32_t last_suffix_steps = 0;
         double last_draft_ms_avg = 0.0;
+        double last_t_prep_ms = 0.0;
+        double last_t_main_decode_ms = 0.0;
+        double last_t_verify_cpu_ms = 0.0;
+        double last_t_commit_ms = 0.0;
+        double last_t_draft_ms = 0.0;
+        double last_t_markov_ms = 0.0;
         auto run_sf_greedy = [&](int32_t n_gen, bool is_double, llama_tokens & out_toks,
                                  double & pp_tps, double & eff_tps, double & mean_acc,
                                  double & step_ms_avg, double & avg_exp, double & skip_pct,
@@ -7213,6 +7219,7 @@ void server_routes::init_routes() {
             int32_t n_steps = 0, total_acc_drafts = 0, suffix_steps = 0;
             double sum_exp = 0.0; int32_t sum_skips = 0, total_tokens_run = 0;
             int64_t markov_us = 0, draft_us = 0;
+            int64_t prep_us = 0, main_dec_us = 0, verify_cpu_us = 0, commit_us = 0;
             // Lightweight CPU SuffixDecoding n-gram table (O(1) lookup, indexed on prompt + generated output)
             std::vector<llama_token> hist_toks(ptoks.begin(), ptoks.end());
             auto hash_gram = [&](int32_t end_excl, int32_t len) -> uint64_t {
@@ -7272,6 +7279,7 @@ void server_routes::init_routes() {
             int64_t t0 = ggml_time_us();
 
             while ((int32_t) out_toks.size() < n_gen) {
+                int64_t tp0 = ggml_time_us();
                 const bool cur_is_suffix = next_is_suffix && !is_double;
                 const int32_t cur_v = cur_is_suffix ? ((int32_t) drafts.size() + 1) : n_verify;
                 if (cur_is_suffix) {
@@ -7295,9 +7303,13 @@ void server_routes::init_routes() {
                         push_tok(b, mask_tok, pos + n_verify + m, false);
                     }
                 }
+                int64_t td_dec0 = ggml_time_us();
+                prep_us += (td_dec0 - tp0);
 
                 if (llama_decode(ctx, b) != 0) { llama_batch_free(b); return false; }
                 llama_synchronize(ctx);
+                int64_t tv0 = ggml_time_us();
+                main_dec_us += (tv0 - td_dec0);
                 if (telemetry) {
                     sum_exp += llama_zaya_sf_get_last_avg_unique_experts(ctx);
                     sum_skips += llama_zaya_sf_get_last_skip_count(ctx);
@@ -7329,6 +7341,8 @@ void server_routes::init_routes() {
                 if (suffix_decode) {
                     index_suf(prev_hist_sz, (int32_t) hist_toks.size());
                 }
+                int64_t tc0 = ggml_time_us();
+                verify_cpu_us += (tc0 - tv0);
 
                 // Rewind KV + CCA conv/v-del state to pos + n_accept
                 if (!is_double) {
@@ -7336,6 +7350,7 @@ void server_routes::init_routes() {
                 } else {
                     llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + n_accept, -1);
                 }
+                commit_us += (ggml_time_us() - tc0);
                 pos += n_accept;
                 n_steps++;
                 anchor = next_tok;
@@ -7350,16 +7365,24 @@ void server_routes::init_routes() {
                         } else {
                             // Previous step was M=0 suffix (no mask canvas computed).
                             // Run SF(1, n_mask) at pos, emit its exact verify[0] token, commit pos, and draft for pos+1!
+                            int64_t sp0 = ggml_time_us();
                             llama_zaya_sf_configure(ctx, 1, n_mask, telemetry);
                             b.n_tokens = 0;
                             push_tok(b, anchor, pos, true);
                             for (int32_t m = 0; m < n_mask; ++m) push_tok(b, mask_tok, pos + 1 + m, false);
+                            int64_t sd0 = ggml_time_us();
+                            prep_us += (sd0 - sp0);
                             if (llama_decode(ctx, b) != 0) { llama_batch_free(b); return false; }
                             llama_synchronize(ctx);
+                            int64_t sv0 = ggml_time_us();
+                            main_dec_us += (sv0 - sd0);
                             const float * lg0 = llama_get_logits_ith(ctx, 0);
                             llama_token t0_next = 0; float mg0 = 0.0f;
                             argmax_top2(lg0, t0_next, mg0);
+                            int64_t sc0 = ggml_time_us();
+                            verify_cpu_us += (sc0 - sv0);
                             llama_zaya_sf_commit(ctx, 1, pos);
+                            commit_us += (ggml_time_us() - sc0);
                             out_toks.push_back(t0_next);
                             hist_toks.push_back(t0_next);
                             if (suffix_decode) {
@@ -7394,6 +7417,12 @@ void server_routes::init_routes() {
             n_steps_out = n_steps;
             last_suffix_steps = suffix_steps;
             last_draft_ms_avg = n_steps > 0 ? (draft_us / 1000.0) / n_steps : 0.0;
+            last_t_prep_ms = n_steps > 0 ? (prep_us / 1000.0) / n_steps : 0.0;
+            last_t_main_decode_ms = n_steps > 0 ? (main_dec_us / 1000.0) / n_steps : 0.0;
+            last_t_verify_cpu_ms = n_steps > 0 ? (verify_cpu_us / 1000.0) / n_steps : 0.0;
+            last_t_commit_ms = n_steps > 0 ? (commit_us / 1000.0) / n_steps : 0.0;
+            last_t_draft_ms = last_draft_ms_avg;
+            last_t_markov_ms = n_steps > 0 ? (markov_us / 1000.0) / n_steps : 0.0;
             step_ms_avg = n_steps > 0 ? dt_ms / n_steps : 0.0;
             eff_tps = dt_ms > 0.0 ? (double) out_toks.size() * 1000.0 / dt_ms : 0.0;
             mean_acc = n_steps > 0 ? (double) total_acc_drafts / n_steps : 0.0;
@@ -7534,6 +7563,12 @@ void server_routes::init_routes() {
             out["step_ms"] = step_ms;
             out["markov_ms_per_step"] = mkms;
             out["draft_ms_per_step"] = last_draft_ms_avg;
+            out["t_prep_ms"] = last_t_prep_ms;
+            out["t_main_decode_ms"] = last_t_main_decode_ms;
+            out["t_verify_cpu_ms"] = last_t_verify_cpu_ms;
+            out["t_commit_ms"] = last_t_commit_ms;
+            out["t_draft_ms"] = last_t_draft_ms;
+            out["t_markov_ms"] = last_t_markov_ms;
             out["suffix_steps"] = last_suffix_steps;
             out["suffix_step_pct"] = nst > 0 ? (100.0 * last_suffix_steps / nst) : 0.0;
             out["avg_unique_experts_per_layer"] = avg_exp;
