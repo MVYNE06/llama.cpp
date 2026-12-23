@@ -9721,11 +9721,11 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
             folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[2]);
             break;
         case VK_MUL_MAT_MAT:
-            // On AMD GCN (Vega 7 / gfx90c, int dot: 0), q8_0 small-N (9..16) exceeds mul_mat_vec_max_cols (8)
+            // On AMD GCN (Vega 7 / gfx90c, int dot: 0), q8_0/f32 small-N (9..16) exceeds mul_mat_vec_max_cols (8)
             // and falls into wide mul_mm tiles (~84% empty). Chunking into <=8-col mul_mat_vec dispatches
-            // stays on native q8_0 MMV with zero f16 dequant and only 2 weight reads.
+            // stays on native MMV with zero f16 dequant and only 2 weight reads.
             if (ctx->device->architecture == AMD_GCN &&
-                src0->type == GGML_TYPE_Q8_0 &&
+                (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F32) &&
                 dst->type == GGML_TYPE_F32 &&
                 dst->ne[0] <= 256 &&
                 dst->ne[1] > mul_mat_vec_max_cols && dst->ne[1] <= 16 &&
