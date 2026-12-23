@@ -7370,7 +7370,7 @@ void server_routes::init_routes() {
                             if (roll_macc < 0.8) { low_streak++; high_streak = 0; }
                             else if (cur_v >= 2 && n_accept >= cur_v) { high_streak++; low_streak = 0; }
                             else { low_streak = 0; high_streak = 0; }
-                            if (low_streak >= 2) { cur_bucket_v = 1; cur_bucket_m = n_mask; }
+                            if (low_streak >= 2) { cur_bucket_v = 1; cur_bucket_m = 0; }
                             else if (high_streak >= 2) { cur_bucket_v = 6; cur_bucket_m = std::max(n_mask, 8); }
                             else { cur_bucket_v = n_verify; cur_bucket_m = n_mask; }
                         }

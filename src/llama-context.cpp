@@ -5988,6 +5988,14 @@ bool llama_context::zaya_sf_configure(int32_t n_verify, int32_t n_mask, bool ena
     const int32_t n_layer = (int32_t) model.hparams.n_layer();
     const int64_t n_vocab = model.vocab.n_tokens();
 
+    // 9A Fast-path: if configuration unchanged and snapshot buffer allocated, keep graphs & buffers hot!
+    if (zaya_sf.n_verify == n_verify &&
+        zaya_sf.n_mask == n_mask &&
+        zaya_sf.telemetry_enabled == enable_telemetry &&
+        (n_mask <= 0 && n_verify <= 1 ? true : (zaya_sf_snap_buf != nullptr && zaya_sf.r_snap.size() == (size_t) n_layer))) {
+        return true;
+    }
+
     zaya_sf.n_verify = n_verify;
     zaya_sf.n_mask   = n_mask;
     zaya_sf.telemetry_enabled = enable_telemetry;
@@ -6129,24 +6137,63 @@ bool llama_context::zaya_sf_commit(int32_t n_accept, llama_pos pos_start) {
 
     const int32_t n_layer = (int32_t) model.hparams.n_layer();
     const int64_t snap_idx = n_accept - 1;
-    std::vector<uint8_t> tmp;
-    for (int32_t il = 0; il < n_layer; ++il) {
-        ggml_tensor * rs = zaya_sf.r_snap[il];
-        ggml_tensor * ss = zaya_sf.s_snap[il];
-        ggml_tensor * rd = mem_recr->r_l[il];
-        ggml_tensor * sd = mem_recr->s_l[il];
-        if (!rs || !ss || !rd || !sd) {
-            continue;
-        }
-        const size_t r_bytes = (size_t) rs->nb[1];
-        tmp.resize(r_bytes);
-        ggml_backend_tensor_get(rs, tmp.data(), (size_t) snap_idx * r_bytes, r_bytes);
-        ggml_backend_tensor_set(rd, tmp.data(), 0, r_bytes);
+    // 9A: Prefer single-batch async GPU-to-GPU copy (zero host roundtrips) when snap & recurrent buffers share backend.
+    ggml_backend_t dev_bk = !backends.empty() ? backends[0].get() : nullptr;
+    bool did_async = false;
+    if (dev_bk && n_layer > 0 && zaya_sf.r_snap[0] && mem_recr->r_l[0] &&
+        zaya_sf.r_snap[0]->buffer && mem_recr->r_l[0]->buffer &&
+        ggml_backend_buffer_get_type(zaya_sf.r_snap[0]->buffer) == ggml_backend_buffer_get_type(mem_recr->r_l[0]->buffer)) {
+        did_async = true;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            ggml_tensor * rs = zaya_sf.r_snap[il];
+            ggml_tensor * ss = zaya_sf.s_snap[il];
+            ggml_tensor * rd = mem_recr->r_l[il];
+            ggml_tensor * sd = mem_recr->s_l[il];
+            if (!rs || !ss || !rd || !sd) {
+                continue;
+            }
+            const size_t r_bytes = (size_t) rs->nb[1];
+            ggml_tensor rs_slice = *rs;
+            rs_slice.view_src = rs->view_src ? rs->view_src : rs;
+            rs_slice.view_offs = rs->view_offs + (size_t) snap_idx * r_bytes;
+            rs_slice.data = (char *) rs->data + (size_t) snap_idx * r_bytes;
+            rs_slice.ne[1] = 1;
+            rs_slice.nb[2] = rs_slice.nb[1];
+            rs_slice.nb[3] = rs_slice.nb[1];
+            ggml_backend_tensor_copy_async(dev_bk, dev_bk, &rs_slice, rd);
 
-        const size_t s_bytes = (size_t) ss->nb[1];
-        tmp.resize(s_bytes);
-        ggml_backend_tensor_get(ss, tmp.data(), (size_t) snap_idx * s_bytes, s_bytes);
-        ggml_backend_tensor_set(sd, tmp.data(), 0, s_bytes);
+            const size_t s_bytes = (size_t) ss->nb[1];
+            ggml_tensor ss_slice = *ss;
+            ss_slice.view_src = ss->view_src ? ss->view_src : ss;
+            ss_slice.view_offs = ss->view_offs + (size_t) snap_idx * s_bytes;
+            ss_slice.data = (char *) ss->data + (size_t) snap_idx * s_bytes;
+            ss_slice.ne[1] = 1;
+            ss_slice.nb[2] = ss_slice.nb[1];
+            ss_slice.nb[3] = ss_slice.nb[1];
+            ggml_backend_tensor_copy_async(dev_bk, dev_bk, &ss_slice, sd);
+        }
+        ggml_backend_synchronize(dev_bk);
+    }
+    if (!did_async) {
+        static std::vector<uint8_t> tmp;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            ggml_tensor * rs = zaya_sf.r_snap[il];
+            ggml_tensor * ss = zaya_sf.s_snap[il];
+            ggml_tensor * rd = mem_recr->r_l[il];
+            ggml_tensor * sd = mem_recr->s_l[il];
+            if (!rs || !ss || !rd || !sd) {
+                continue;
+            }
+            const size_t r_bytes = (size_t) rs->nb[1];
+            tmp.resize(r_bytes);
+            ggml_backend_tensor_get(rs, tmp.data(), (size_t) snap_idx * r_bytes, r_bytes);
+            ggml_backend_tensor_set(rd, tmp.data(), 0, r_bytes);
+
+            const size_t s_bytes = (size_t) ss->nb[1];
+            tmp.resize(s_bytes);
+            ggml_backend_tensor_get(ss, tmp.data(), (size_t) snap_idx * s_bytes, s_bytes);
+            ggml_backend_tensor_set(sd, tmp.data(), 0, s_bytes);
+        }
     }
 
     // Rewind recurrent cell position & KV cache cleanly (drops rejected verify rows + all M mask rows)
